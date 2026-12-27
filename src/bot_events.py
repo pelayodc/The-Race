@@ -13,11 +13,11 @@ from leaderboard import LeaderboardView, estimate_leaderboard_api_calls, send_da
 from matchmaking import MatchmakingView, delete_empty_matchmaking_team_channels, finish_captain_draft_if_complete, is_draft_complete, process_captain_draft_timeout, remove_player_from_matchmaking_draft, user_queue_index
 from persistent_messages import refresh_admin_message, refresh_configured_admin_message, refresh_matchmaking_message, setup_matchmaking_message
 from solo_queue import update_solo_queue_status
-from state import admin_channel_id, ensure_admin_state, ensure_matchmaking_state, leaderboard_channel_id, load_json_data, matchmaking_channel_id
+from state import admin_channel_id, ensure_admin_state, ensure_matchmaking_state, guild_is_allowed, leaderboard_channel_id, load_json_data, matchmaking_channel_id
 from utils.auditUtils import log_event, system_actor
 from utils.commonUtils import dailyPostTimer, discordChannel, jsonFile, requestLimit
 from utils.dataUtils import checkForNewPatchNotes, numberOfSummoners, riotBackoffRemaining, riotBackoffTimestamp, update
-from utils.jsonUtils import openJsonFile, writeToJsonFile
+from utils.jsonUtils import writeToJsonFile
 
 
 def register_events(bot):
@@ -49,6 +49,8 @@ def register_events(bot):
 
     @bot.event
     async def on_voice_state_update(member, before, after):
+        if not guild_is_allowed(member.guild) or before.channel == after.channel:
+            return
         json_data = ensure_matchmaking_state(load_json_data())
         if json_data.get("matchmakingInProgress"):
             await delete_empty_matchmaking_team_channels(member.guild)
@@ -72,6 +74,7 @@ def register_events(bot):
                 queue_changed = True
 
         if queue_changed:
+            message = None
             if json_data.get("matchmakingDraft") and is_draft_complete(json_data):
                 success, message, json_data = await finish_captain_draft_if_complete(member.guild, json_data)
                 log_event("matchmaking_captain_draft_finished", actor=system_actor(), status="success" if success else "error", summary=message or "Captain draft finished after voice update.")
@@ -122,7 +125,7 @@ def register_events(bot):
 
     @tasks.loop(seconds=60)
     async def updateRaceImage():
-        json_data = ensure_admin_state(openJsonFile(jsonFile) or {})
+        json_data = ensure_admin_state(load_json_data())
         estimated_calls = estimate_leaderboard_api_calls(json_data)
         safeRequestLimit = requestLimit if requestLimit and requestLimit > 0 else 100
         calculatedInterval = math.floor(60 * numberOfSummoners(5) / (safeRequestLimit * 0.7))
@@ -176,14 +179,14 @@ def register_events(bot):
             log_event("leaderboard_update", actor=system_actor(), status="success" if summoners else "error", summary=f"Normal leaderboard update {status}.", details={"updated": bool(updated), "force": bool(force_leaderboard), "summoners": len(summoners or [])})
             solo_queue_changed = False
             if summoners:
-                latest_json_data = openJsonFile(jsonFile) or json_data
+                latest_json_data = load_json_data()
                 solo_queue_changed, latest_json_data = await update_solo_queue_status(latest_json_data, summoners)
             if summoners and (updated or force_leaderboard or solo_queue_changed):
                 channel = await get_discord_channel(leaderboard_channel_id(json_data))
                 if not channel:
                     log_event("leaderboard_update", actor=system_actor(), status="error", summary="Leaderboard channel was not found.", details={"channelId": str(leaderboard_channel_id(json_data))})
                     return
-                latest_json_data = openJsonFile(jsonFile) or json_data
+                latest_json_data = load_json_data()
                 latest_json_data['leaderboardMessageId'] = await send_or_edit_leaderboard(channel, latest_json_data, summoners)
                 writeToJsonFile(jsonFile, latest_json_data)
             await refresh_configured_admin_message()

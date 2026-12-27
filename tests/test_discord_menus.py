@@ -7,7 +7,7 @@ import pytest
 
 import discord_menus as menus
 from menu_session import MenuSession, SessionView, page_slice
-from state import ensure_admin_state
+from state import ensure_admin_state, utc_now_iso
 
 
 class Response:
@@ -230,7 +230,9 @@ async def test_account_link_primary_and_confirmed_unlink(menu_data, interaction)
 @pytest.mark.parametrize("approve", [True, False])
 async def test_requests_revalidate_and_do_not_apply_twice(approve, menu_data, interaction):
     menu_data["summoners"]["New#EUW"] = {}
-    menu_data["discordLinkRequests"] = [{"id": "request-1", "discordUserId": "99", "summonerFullName": "New#EUW"}]
+    menu_data["discordLinkRequests"] = [{
+        "id": "request-1", "discordUserId": "99", "summonerFullName": "New#EUW", "requestedAt": utc_now_iso()
+    }]
     menu = menus.AdminMenu(99)
     menu.section, menu.selected = "requests", "request-1"
     await menu.request_action(interaction, approve)
@@ -320,3 +322,106 @@ async def test_pagination_clamps_after_records_are_removed(menu_data, interactio
     assert menu.page == 0
     assert not any(getattr(c, "label", None) == "Siguiente" for c in menu.session.view.children)
     menu.session.view.stop()
+
+
+@pytest.mark.asyncio
+async def test_admin_matchmaking_add_voice_channel_enqueues_members_and_skips_bots(menu_data, interaction, monkeypatch):
+    import matchmaking
+
+    monkeypatch.setattr(matchmaking, "load_json_data", lambda: copy.deepcopy(menu_data))
+    monkeypatch.setattr(matchmaking, "writeToJsonFile", lambda path, value: menu_data.update(copy.deepcopy(value)))
+    refresh_mm = AsyncMock()
+    refresh_admin = AsyncMock()
+    monkeypatch.setattr(matchmaking, "refresh_configured_matchmaking_message", refresh_mm)
+    monkeypatch.setattr(matchmaking, "refresh_configured_admin_message", refresh_admin)
+    monkeypatch.setattr(matchmaking, "log_event", lambda *args, **kwargs: None)
+
+    voice_members = [
+        SimpleNamespace(id=1, display_name="P1", bot=False),
+        SimpleNamespace(id=2, display_name="P2", bot=False),
+        SimpleNamespace(id=3, display_name="P3", bot=False),
+        SimpleNamespace(id=99, display_name="Admin", bot=False),
+        SimpleNamespace(id=500, display_name="MusicBot", bot=True),
+    ]
+    voice_channel = SimpleNamespace(id=777, mention="<#777>", members=voice_members)
+    interaction.author.voice = SimpleNamespace(channel=voice_channel)
+
+    menu = menus.AdminMenu(99)
+    menu.section = "matchmaking"
+    await menu.render(interaction)
+    button = next(c for c in menu.session.view.children if getattr(c, "label", None) == "Añadir mi canal de voz")
+    await button.callback(interaction)
+
+    queued_ids = [player["userId"] for player in menu_data["matchmakingQueue"]]
+    assert queued_ids == [1, 2, 3, 99]
+    assert all(player["voiceChannelId"] == 777 for player in menu_data["matchmakingQueue"])
+    assert menu_data["matchmakingQueue"][0]["summonerFullName"] == "Player1#EUW"
+    refresh_mm.assert_awaited_once()
+    refresh_admin.assert_awaited_once()
+    assert "4 jugador(es)" in menu.session.message.edit.call_args.kwargs["content"]
+    menu.session.view.stop()
+
+
+@pytest.mark.asyncio
+async def test_admin_matchmaking_add_voice_channel_requires_voice(menu_data, interaction, monkeypatch):
+    import matchmaking
+
+    monkeypatch.setattr(matchmaking, "load_json_data", lambda: copy.deepcopy(menu_data))
+    writes = []
+    monkeypatch.setattr(matchmaking, "writeToJsonFile", lambda *args: writes.append(args))
+    monkeypatch.setattr(matchmaking, "log_event", lambda *args, **kwargs: None)
+    interaction.author.voice = None
+
+    menu = menus.AdminMenu(99)
+    menu.section = "matchmaking"
+    await menu.render(interaction)
+    button = next(c for c in menu.session.view.children if getattr(c, "label", None) == "Añadir mi canal de voz")
+    await button.callback(interaction)
+
+    assert menu_data["matchmakingQueue"] == []
+    assert writes == []
+    assert "canal de voz" in menu.session.message.edit.call_args.kwargs["content"]
+    menu.session.view.stop()
+
+
+def test_add_voice_channel_members_respects_cap_updates_existing_and_blocks_during_draft(no_database):
+    import matchmaking
+
+    data = ensure_admin_state({
+        "botLanguage": "en",
+        "matchmakingQueue": [
+            {"userId": i, "displayName": f"Old{i}", "voiceChannelId": 100}
+            for i in range(1, 9)
+        ],
+    })
+    voice_channel = SimpleNamespace(id=200, mention="<#200>")
+    members = [
+        SimpleNamespace(id=1, display_name="Updated1", bot=False),
+        SimpleNamespace(id=9, display_name="P9", bot=False),
+        SimpleNamespace(id=10, display_name="P10", bot=False),
+        SimpleNamespace(id=11, display_name="P11", bot=False),
+    ]
+
+    ok, msg, details = matchmaking.add_voice_channel_members_to_queue(data, voice_channel, members)
+    assert ok is True
+    assert details == {"added": 2, "alreadyQueued": 1, "skippedFull": 1}
+    assert len(data["matchmakingQueue"]) == 10
+    assert data["matchmakingQueue"][0]["displayName"] == "Updated1"
+    assert data["matchmakingQueue"][0]["voiceChannelId"] == 200
+    assert "2 player(s)" in msg
+    assert "1 already in queue" in msg
+    assert "1 skipped (queue full)" in msg
+
+    # Queue is now full: trying to add another new player fails with queue_full
+    ok_full, msg_full, details_full = matchmaking.add_voice_channel_members_to_queue(
+        data, voice_channel, [SimpleNamespace(id=12, display_name="P12", bot=False)]
+    )
+    assert ok_full is False
+    assert details_full == {"added": 0, "alreadyQueued": 0, "skippedFull": 1}
+    assert "full" in msg_full.lower()
+
+    # Active draft blocks additions
+    data["matchmakingDraft"] = {"captainIds": ["1", "2"]}
+    ok_draft, msg_draft, _ = matchmaking.add_voice_channel_members_to_queue(data, voice_channel, members)
+    assert ok_draft is False
+    assert "draft" in msg_draft.lower()

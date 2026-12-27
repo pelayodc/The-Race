@@ -43,7 +43,7 @@ The GitHub Wiki can be published manually with `scripts/publish_wiki.sh` or auto
 
 ### Prerequisites
 
-- Python 3.10+
+- Python 3.11+ (Docker and CI use Python 3.12)
 - PostgreSQL 14+ if running without Docker
 - Discord bot token
 - Riot API key

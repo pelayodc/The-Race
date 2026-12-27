@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Docker and Docker Compose for the recommended setup.
-- Python 3.10 or newer for local development.
+- Python 3.11 or newer for local development. Docker and CI use Python 3.12.
 - PostgreSQL 14 or newer for local development without Docker.
 - A Discord bot application and token.
 - A Riot API key.

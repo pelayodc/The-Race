@@ -30,7 +30,11 @@ async def riot_json(url):
         if _budget <= 0:
             raise RuntimeError("Challenge request budget exhausted")
         _budget -= 1
-    response = await asyncio.to_thread(requests.get, url, headers={"X-Riot-Token": riotApKey}, timeout=20)
+    response = await asyncio.to_thread(
+        requests.get, url, headers={"X-Riot-Token": riotApKey}, timeout=20, allow_redirects=False
+    )
+    if 300 <= response.status_code < 400:
+        raise RuntimeError("Unexpected redirect from Riot API")
     if response.status_code == 429:
         _backoff = timestamp() + int(response.headers.get("Retry-After", 120))
     response.raise_for_status()

@@ -1,6 +1,6 @@
 import copy
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import disnake
 from disnake.ext import commands
@@ -194,7 +194,7 @@ async def test_team_channels_preserve_private_source_permissions(monkeypatch):
     async def create(name, **kwargs):
         created.append(kwargs)
         return SimpleNamespace(id=len(created) + 100)
-    guild = SimpleNamespace(get_channel=lambda _: source, create_voice_channel=create)
+    guild = SimpleNamespace(id=10, get_channel=lambda _: source, create_voice_channel=create)
     monkeypatch.setattr(mm, "ensure_role_assignments", lambda d, a, b: (a, b))
     monkeypatch.setattr(mm, "effective_matchmaking_separate_channels", lambda _: True)
     monkeypatch.setattr(mm, "writeToJsonFile", lambda *args: None)
@@ -202,6 +202,7 @@ async def test_team_channels_preserve_private_source_permissions(monkeypatch):
     result = await mm.finish_matchmaking_teams(guild, ensure_matchmaking_state({}),
         [{"userId": "1", "voiceChannelId": 1}], [{"userId": "2"}], "random")
     assert result[0]
+    assert result[2]["matchmakingTeamGuildId"] == 10
     assert len(created) == 2
     assert all(c["overwrites"][private_role].view_channel is False for c in created)
 
@@ -316,6 +317,8 @@ def test_patch_image_download_validates_url_extension_and_size(tmp_path, monkeyp
     assert not dataUtils.is_allowed_patch_url("http://www.leagueoflegends.com/patch.jpg")
     assert not dataUtils.is_allowed_patch_url("https://evil.example/patch.jpg")
     assert not dataUtils.is_allowed_patch_url("https://leagueoflegends.com.evil.example/patch.jpg")
+    assert not dataUtils.is_allowed_patch_url("https://name@leagueoflegends.com/patch.jpg")
+    assert not dataUtils.is_allowed_patch_url("https://leagueoflegends.com:8443/patch.jpg")
 
     ok, path = dataUtils.download_patch_image("https://evil.example/patch.jpg", str(tmp_path))
     assert (ok, path) == (False, None)
@@ -324,10 +327,21 @@ def test_patch_image_download_validates_url_extension_and_size(tmp_path, monkeyp
     assert (ok, path) == (False, None)
 
     class FakeStreamResponse:
-        def __init__(self, chunks, url="https://cmsassets.rgpub.io/patch.png", status_code=200):
+        def __init__(self, chunks, redirect=None):
             self._chunks = chunks
-            self.url = url
-            self.status_code = status_code
+            self.status_code = 302 if redirect else 200
+            self.is_redirect = bool(redirect)
+            self.headers = {"Location": redirect} if redirect else {}
+            self.closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+        def close(self):
+            self.closed = True
 
         def iter_content(self, chunk_size=65536):
             return iter(self._chunks)
@@ -340,20 +354,121 @@ def test_patch_image_download_validates_url_extension_and_size(tmp_path, monkeyp
     ok, path = dataUtils.download_patch_image("https://cmsassets.rgpub.io/patch.png", str(tmp_path), max_bytes=15)
     assert (ok, path) == (False, None)
 
-    monkeypatch.setattr(
-        dataUtils.requests,
-        "get",
-        lambda url, **kwargs: FakeStreamResponse([b"ok"], url="https://evil.example/redirect.png"),
-    )
+    redirect = FakeStreamResponse([], redirect="https://outside.example/redirect.png")
+    visited = []
+
+    def get(url, **kwargs):
+        assert kwargs["allow_redirects"] is False
+        visited.append(url)
+        return redirect
+
+    monkeypatch.setattr(dataUtils.requests, "get", get)
     ok, path = dataUtils.download_patch_image("https://cmsassets.rgpub.io/patch.png", str(tmp_path), max_bytes=100)
     assert (ok, path) == (False, None)
+    assert visited == ["https://cmsassets.rgpub.io/patch.png"]
+    assert redirect.closed
 
-    monkeypatch.setattr(
-        dataUtils.requests,
-        "get",
-        lambda url, **kwargs: FakeStreamResponse([b"pngdata"]),
-    )
+    redirect.headers["Location"] = "/final.png"
+    responses = iter([redirect, FakeStreamResponse([b"pngdata"])])
+    monkeypatch.setattr(dataUtils.requests, "get", lambda url, **kwargs: next(responses))
     ok, path = dataUtils.download_patch_image("https://cmsassets.rgpub.io/patch.PNG?v=1", str(tmp_path), max_bytes=100)
     assert ok is True
     assert path.endswith("patch_image.png")
     assert open(path, "rb").read() == b"pngdata"
+
+
+@pytest.mark.asyncio
+async def test_foreign_voice_events_do_not_access_matchmaking_state(monkeypatch):
+    import bot_events
+
+    bot = commands.InteractionBot()
+    bot_events.register_events(bot)
+    monkeypatch.setenv("DISCORD_GUILD_ID", "10")
+    load_state = Mock()
+    monkeypatch.setattr(bot_events, "load_json_data", load_state)
+    await bot.on_voice_state_update(
+        SimpleNamespace(guild=SimpleNamespace(id=20)),
+        SimpleNamespace(channel=None),
+        SimpleNamespace(channel=object()),
+    )
+    load_state.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_team_channel_cleanup_respects_recorded_guild(monkeypatch):
+    import matchmaking
+
+    data = {"matchmakingTeamGuildId": 10, "matchmakingTeamChannelIds": [101]}
+    channel = SimpleNamespace(members=[], delete=AsyncMock())
+    monkeypatch.setattr(matchmaking, "load_json_data", lambda: data)
+    save = Mock()
+    monkeypatch.setattr(matchmaking, "writeToJsonFile", save)
+    monkeypatch.setenv("DISCORD_GUILD_ID", "20")
+    foreign = SimpleNamespace(id=20, get_channel=Mock())
+
+    await matchmaking.delete_empty_matchmaking_team_channels(foreign)
+    foreign.get_channel.assert_not_called()
+    save.assert_not_called()
+
+    monkeypatch.setenv("DISCORD_GUILD_ID", "10")
+    owner = SimpleNamespace(id=10, get_channel=Mock(return_value=channel))
+    await matchmaking.delete_empty_matchmaking_team_channels(owner)
+    owner.get_channel.assert_called_once_with(101)
+    channel.delete.assert_awaited_once()
+    save.assert_called_once()
+    assert data["matchmakingTeamChannelIds"] == []
+    assert "matchmakingTeamGuildId" not in data
+
+
+def test_link_requests_can_coexist_and_expire():
+    from datetime import datetime, timedelta, timezone
+
+    from linked_accounts import approve_discord_link_request, discord_link_requests, request_discord_link
+
+    summoner = "Player#EUW"
+    data = {"summoners": {summoner: {}}}
+    first = SimpleNamespace(id=11, display_name="First")
+    owner = SimpleNamespace(id=22, display_name="Owner")
+    assert request_discord_link(data, first, summoner)[0]
+    assert request_discord_link(data, owner, summoner)[0]
+    first_request, owner_request = discord_link_requests(data)
+    assert not request_discord_link(data, first, summoner)[0]
+    assert not approve_discord_link_request(data, first_request["id"], owner)[0]
+
+    first_request["requestedAt"] = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+    assert discord_link_requests(data) == [owner_request]
+    assert not approve_discord_link_request(data, first_request["id"], first)[0]
+    assert approve_discord_link_request(data, owner_request["id"], owner)[0]
+    assert data["summoners"][summoner]["discordUserId"] == "22"
+
+
+@pytest.mark.asyncio
+async def test_solo_queue_poll_does_not_restore_revoked_link_or_subscription(monkeypatch, tmp_path, no_database, make_summoner):
+    import solo_queue
+    from utils import commonUtils
+    from utils.jsonUtils import openJsonFile, writeToJsonFile
+
+    path = tmp_path / "state.json"
+    monkeypatch.setattr(commonUtils, "jsonFile", path)
+    monkeypatch.setattr(solo_queue, "jsonFile", path)
+    writeToJsonFile(path, {
+        "summoners": {"Player#EUW": {"discordUserId": "10", "puuid": "p1"}},
+        "soloQueueSubscriptions": {"99": ["10"]},
+    })
+
+    async def fetch_game(summoner):
+        latest = openJsonFile(path)
+        del latest["summoners"]["Player#EUW"]["discordUserId"]
+        latest["soloQueueSubscriptions"].clear()
+        writeToJsonFile(path, latest)
+        return {"inGame": True, "gameId": "1"}
+
+    monkeypatch.setattr(solo_queue, "fetch_active_game", fetch_game)
+    monkeypatch.setattr(solo_queue, "send_dm", AsyncMock(return_value=True))
+    monkeypatch.setattr(solo_queue, "log_event", lambda *args, **kwargs: None)
+    changed, _ = await solo_queue.update_solo_queue_status(openJsonFile(path), [make_summoner("Player#EUW")])
+    assert changed
+    stored = openJsonFile(path)
+    assert stored["summoners"] == {"Player#EUW": {"puuid": "p1"}}
+    assert stored["soloQueueSubscriptions"] == {}
+    assert stored["soloQueueStatus"]["10"]["inGame"]

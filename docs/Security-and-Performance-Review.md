@@ -11,16 +11,24 @@ a dependency vulnerability certification.
 - **High: missing command authorization.** `/add`, `/remove` and
   `/admin_matchmaking` now require administrator authorization independently of
   feature toggles. Forced `/patch` checks are also restricted and rate-limited.
-- **High: shared state accessible from another server.** Slash commands and
-  administrator permission checks now restrict access to `DISCORD_GUILD_ID`, or
-  the guild of the configured cached `DISCORD_CHANNEL`. Unknown guilds fail closed.
+- **High: shared state accessible from another server.** Slash commands, public
+  persistent buttons and matchmaking voice events check the configured guild.
+  Matchmaking records the guild that created each set of team channels.
 - **High: unverified account reservations.** A verified account owner can replace
   pending registrations claiming that PUUID; an approved registration cannot be
   overwritten. Replacement is audited.
-- **High: stale subscription snapshots.** Confirming a DM now updates only the
-  subscription value transactionally in PostgreSQL. The legacy JSON path reloads
-  state after the DM before saving. This fixes the reproduced loss of an unrelated
-  account added during DM delivery, but not all legacy snapshot races below.
+- **High: stale snapshot writes.** Routine PostgreSQL saves update changed rows
+  in one transaction and reject overlapping edits. Legacy JSON saves merge
+  changes under an in-process lock. Explicit imports can still replace state.
+- **Medium: pending Discord link claims.** Multiple members can request the same
+  Riot account. Requests expire after 24 hours. An administrator verifies
+  ownership and approves the appropriate request.
+- **Medium: unvalidated patch-note redirects.** The index, articles and images
+  validate each redirect destination before sending the next request. Authenticated
+  Riot API calls disable redirects.
+- **Medium: vulnerable runtime dependencies.** Docker and CI now use Python 3.12.
+  The dependencies require Pillow 13 or later and a newer Psycopg binary. CI
+  checks the version of the loaded PostgreSQL client library.
 - **High: destructive integration test configuration.** The PostgreSQL fixture
   rejects database names other than `test_*` or `*_test` before initializing or
   dropping tables. Operators must still supply a disposable database and user.
@@ -54,26 +62,19 @@ a dependency vulnerability certification.
 
 ## Follow-Up Work
 
-1. **High: legacy snapshot writes remain unsafe with overlapping writers.**
-   `storage.save_state` replaces four tables from a caller's complete dictionary.
-   Other workflows still hold snapshots across awaits, so a later save can erase
-   newer updates, including a targeted subscription update. Replace snapshots with
-   targeted transactions or optimistic revisions. Until then, run one bot instance;
-   that reduces but does not eliminate in-process races.
-2. **High availability risk: synchronous work remains on the event loop.**
+1. **High availability risk: synchronous work remains on the event loop.**
    Legacy Riot collection, image generation and SQLAlchemy operations can still
    stall Discord handling, despite bounded waits. Introduce an async repository/
-   HTTP layer or worker ownership for complete transactions. Offloading arbitrary
-   snapshot writers independently would increase the race risk above.
-3. **Medium: unbounded cache and challenge document growth.** Every legacy load
+   HTTP layer or worker ownership for complete transactions.
+2. **Medium: unbounded cache and challenge document growth.** Every legacy load
    reads cached matches/timelines, while each challenge edit rewrites all editions
    for the guild. Separate editions/records/deliveries, add retention policies,
    and update only changed records.
-4. **Medium: repeated historical collection.** Each player scan still paginates
+3. **Medium: repeated historical collection.** Each player scan still paginates
    the whole edition window. Add an incremental cursor with an overlap window and
    recovery tests before reducing the scan range. Rotation improves fairness but
    does not replace distributed rate limiting or guarantee freshness under load.
-5. **Hardening: runtime and supply chain.** The Docker image still runs as root.
+4. **Hardening: runtime and supply chain.** The Docker image still runs as root.
    Moving to a non-root user requires verifying writable asset/cache paths and
    existing mounts. Review pinned dependencies with a current vulnerability scanner,
    pin action/container digests, and configure branch protection separately.
@@ -87,8 +88,8 @@ private voice permissions, batched history recovery and scheduler fairness.
 The PostgreSQL suite includes targeted-update isolation and rollback tests.
 
 Local tests and the offline challenge simulation do not validate live Discord
-permissions or Riot behavior. PostgreSQL integration tests require a dedicated
-database and run in CI; they were not executed locally without that service.
+permissions or Riot behavior. PostgreSQL integration tests use a disposable
+database and also run in CI.
 No production deployment, live load test, secrets inspection or current dependency
 advisory scan was performed. Workflow permissions must also be checked against
 the actual repository settings after publication.

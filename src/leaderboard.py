@@ -14,7 +14,7 @@ from state import ensure_admin_state, leaderboard_channel_id, load_json_data, ut
 from utils.auditUtils import log_event
 from utils.commonUtils import Rank, discordChannel, jsonFile, outputPath, riotApKey
 from utils.dataUtils import riotBackoffRemaining, riotBackoffTimestamp, update
-from utils.jsonUtils import openJsonFile, writeToJsonFile
+from utils.jsonUtils import writeToJsonFile
 
 
 def rank_icon(tier):
@@ -407,7 +407,7 @@ async def force_leaderboard_refresh(actor=None):
         log_event("leaderboard_force_refresh", actor=actor, status="error", summary=message, details={"channelId": str(leaderboard_channel_id(json_data))})
         return False, message, json_data
 
-    latest_json_data = openJsonFile(jsonFile) or json_data
+    latest_json_data = load_json_data()
     latest_json_data["leaderboardMessageId"] = await send_or_edit_leaderboard(channel, latest_json_data, summoners)
     writeToJsonFile(jsonFile, latest_json_data)
     message = t(json_data, "leaderboard.refresh_done", updated=bool(updated), count=len(summoners))
@@ -461,7 +461,7 @@ async def add_summoner_to_data(name, tagline, platform, region):
 
     response = requests.get(
         f'https://{region}.api.riotgames.com/riot/account/v1/accounts/by-riot-id/{quote(name, safe="")}/{quote(tagline, safe="")}',
-        headers={"X-Riot-Token": riotApKey}, timeout=15,
+        headers={"X-Riot-Token": riotApKey}, timeout=15, allow_redirects=False,
     )
     if response.status_code != 200:
         return False, t(json_data, "leaderboard.invalid_summoner", summoner=summoner_full_name)
@@ -472,7 +472,7 @@ async def add_summoner_to_data(name, tagline, platform, region):
 
     response = requests.get(
         f'https://{platform}.api.riotgames.com/lol/summoner/v4/summoners/by-puuid/{quote(summoner_puuid, safe="")}',
-        headers={"X-Riot-Token": riotApKey}, timeout=15,
+        headers={"X-Riot-Token": riotApKey}, timeout=15, allow_redirects=False,
     )
     if response.status_code != 200:
         return False, t(json_data, "leaderboard.profile_fetch_failed", summoner=summoner_full_name)

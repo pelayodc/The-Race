@@ -17,14 +17,32 @@ HIGH_ELO_CACHE_SECONDS = 600
 ALLOWED_PATCH_HOSTS = ("leagueoflegends.com", "riotgames.com", "rgpub.io")
 ALLOWED_PATCH_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
 MAX_PATCH_IMAGE_BYTES = 15 * 1024 * 1024
+MAX_PATCH_REDIRECTS = 5
 
 
 def is_allowed_patch_url(url):
-    parsed = urlparse(str(url or ""))
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or not host:
+    try:
+        parsed = urlparse(str(url or ""))
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or parsed.username is not None or parsed.port not in (None, 443):
+            return False
+    except ValueError:
         return False
-    return any(host == allowed or host.endswith(f".{allowed}") for allowed in ALLOWED_PATCH_HOSTS)
+    return bool(re.fullmatch(r"[a-z0-9.-]+", host)) and any(
+        host == allowed or host.endswith(f".{allowed}") for allowed in ALLOWED_PATCH_HOSTS
+    )
+
+
+def get_patch_response(url, *, stream=False):
+    for _ in range(MAX_PATCH_REDIRECTS + 1):
+        if not is_allowed_patch_url(url):
+            raise requests.exceptions.InvalidURL("Patch URL is outside the allowed Riot domains.")
+        response = requests.get(url, timeout=15, stream=stream, allow_redirects=False)
+        if not response.is_redirect:
+            return response
+        response.close()
+        url = urljoin(url, response.headers["Location"])
+    raise requests.TooManyRedirects("Patch request exceeded its redirect limit.")
 
 
 def download_patch_image(image_url, save_dir, max_bytes=MAX_PATCH_IMAGE_BYTES):
@@ -43,30 +61,21 @@ def download_patch_image(image_url, save_dir, max_bytes=MAX_PATCH_IMAGE_BYTES):
         print(f"Rejected unsupported patch image extension: {file_extension}")
         return False, None
 
-    try:
-        response = requests.get(image_url, timeout=15, stream=True)
-    except requests.RequestException:
-        print("Failed to download image.")
-        return False, None
-
-    if response.status_code != 200:
-        print("Failed to download image.")
-        return False, None
-
-    if not is_allowed_patch_url(getattr(response, "url", None) or image_url):
-        print("Rejected patch image redirect outside allowed Riot domains.")
-        return False, None
-
     chunks = []
     total = 0
-    for chunk in response.iter_content(chunk_size=65536):
-        if not chunk:
-            continue
-        total += len(chunk)
-        if total > max_bytes:
-            print("Rejected patch image exceeding maximum allowed size.")
-            return False, None
-        chunks.append(chunk)
+    try:
+        with get_patch_response(image_url, stream=True) as response:
+            if response.status_code != 200:
+                return False, None
+            for chunk in response.iter_content(chunk_size=65536):
+                total += len(chunk)
+                if total > max_bytes:
+                    print("Rejected patch image exceeding maximum allowed size.")
+                    return False, None
+                chunks.append(chunk)
+    except (requests.RequestException, ValueError):
+        print("Failed to download patch image.")
+        return False, None
 
     os.makedirs(save_dir, exist_ok=True)
     save_path = os.path.join(save_dir, f"patch_image.{file_extension}")
@@ -86,7 +95,9 @@ def riotBackoffTimestamp():
 
 def record_riot_error(context, summary, details=None):
     details = details or {}
-    jsonData = openJsonFile(jsonFile) or {}
+    jsonData = openJsonFile(jsonFile)
+    if jsonData is None:
+        jsonData = {}
     jsonData["lastRiotError"] = {
         "timestamp": datetime.now().isoformat(),
         "context": context,
@@ -110,7 +121,7 @@ def riot_get(url, context):
         return False, None, riotBackoffRemaining()
 
     try:
-        response = requests.get(url, headers={"X-Riot-Token": riotApKey}, timeout=15)
+        response = requests.get(url, headers={"X-Riot-Token": riotApKey}, timeout=15, allow_redirects=False)
     except requests.RequestException:
         record_riot_error(context, "Riot request failed or timed out.")
         return False, None, None
@@ -145,7 +156,7 @@ def riot_get_status(url, context, allowed_statuses=None):
         return False, None, riotBackoffRemaining(), None
 
     try:
-        response = requests.get(url, headers={"X-Riot-Token": riotApKey}, timeout=15)
+        response = requests.get(url, headers={"X-Riot-Token": riotApKey}, timeout=15, allow_redirects=False)
     except requests.RequestException:
         record_riot_error(context, "Riot request failed or timed out.")
         return False, None, None, None
@@ -592,14 +603,20 @@ def checkForNewPatchNotes(jsonFilePath, forceUpdate):
     def downloadImage(imageUrl, saveDir):
         return download_patch_image(imageUrl, saveDir)
 
-    latestPatchData = openJsonFile(jsonFilePath) or {}
+    latestPatchData = openJsonFile(jsonFilePath)
+    if latestPatchData is None:
+        latestPatchData = {}
 
     latestPatch = latestPatchData.get("latestPatch", 0)
 
     # URL of the League of Legends patch notes page
     url = "https://www.leagueoflegends.com/en-us/news/tags/patch-notes/"
 
-    response = requests.get(url, timeout=15)
+    try:
+        response = get_patch_response(url)
+    except (requests.RequestException, ValueError):
+        print("Failed to fetch patch notes.")
+        return False, None, daysAgo, daysUntilNextPatch, None, None
     if response.status_code != 200:
         print(f"Failed to fetch patch notes. Status code: {response.status_code}")
         return False, None, daysAgo, daysUntilNextPatch, None, None
@@ -623,7 +640,7 @@ def checkForNewPatchNotes(jsonFilePath, forceUpdate):
         return False, None, daysAgo, daysUntilNextPatch, None, None
 
     newPatch = patchMatch.group(1)
-    fullUrl = urljoin(url, patchLink["href"])
+    fullUrl = urljoin(response.url, patchLink["href"])
     if not is_allowed_patch_url(fullUrl):
         print("Rejected patch article URL outside allowed Riot domains.")
         return False, None, daysAgo, daysUntilNextPatch, None, None
@@ -640,7 +657,11 @@ def checkForNewPatchNotes(jsonFilePath, forceUpdate):
         daysUntilNextPatch = (nextPatchDate - dateNow).days + 1
 
     if (patchVersion(newPatch) > patchVersion(latestPatch)) or forceUpdate:
-        patchResponse = requests.get(fullUrl, timeout=15)
+        try:
+            patchResponse = get_patch_response(fullUrl)
+        except (requests.RequestException, ValueError):
+            print("Failed to fetch patch article.")
+            return False, None, daysAgo, daysUntilNextPatch, None, None
         if patchResponse.status_code != 200:
             print(f"Failed to fetch patch article. Status code: {patchResponse.status_code}")
             return False, None, daysAgo, daysUntilNextPatch, None, None
@@ -650,7 +671,7 @@ def checkForNewPatchNotes(jsonFilePath, forceUpdate):
         imgPath = None
 
         if imageUrl:
-            imageUrl = urljoin(fullUrl, imageUrl)
+            imageUrl = urljoin(patchResponse.url, imageUrl)
             saveDir = assetPath("Imgs", "patch highlights")
             imgDownloaded, imgPath = downloadImage(imageUrl, saveDir)
             if not imgDownloaded:

@@ -8,7 +8,8 @@ from utils.jsonUtils import openJsonFile
 
 
 def load_json_data():
-    return openJsonFile(jsonFile) or {}
+    data = openJsonFile(jsonFile)
+    return data if data is not None else {}
 
 def utc_now_iso():
     return datetime.now(timezone.utc).isoformat()

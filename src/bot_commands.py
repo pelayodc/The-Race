@@ -150,6 +150,7 @@ def register_commands(bot):
         await send_ephemeral_inter_send(inter, message)
 
     @bot.slash_command(name="link_discord", description="Request linking your Discord to a leaderboard summoner")
+    @commands.cooldown(5, 60, commands.BucketType.user)
     async def link_discord(inter: ApplicationCommandInteraction, name: str, tagline: str):
         await inter.response.defer(ephemeral=True)
         json_data = ensure_admin_state(load_json_data())

@@ -18,9 +18,9 @@ denied. Other servers cannot use the slash commands or administer this shared st
 Server; enabling leaderboard chat commands does not remove this requirement.
 Manual `/patch` checks have a per-server 60-second cooldown.
 
-Run only one bot instance against a production database: the legacy snapshot
-storage does not yet support concurrent writers safely. PostgreSQL integration
-tests must use a separate disposable database named `test_*` or `*_test`.
+Run one bot instance per deployment. Matchmaking locks and Riot request budgets
+are local to each process. PostgreSQL integration tests require a disposable
+database named `test_*` or `*_test`.
 
 ## Scheduled Leaderboard and Daily Image Updates
 
@@ -103,7 +103,9 @@ Separate voice channels require Discord permissions to manage channels and move 
 
 Linked accounts are implemented in `src/linked_accounts.py`.
 
-Users can request a link with `/link_discord`. Admins can:
+Users can request a link with `/link_discord`. Requests expire after 24 hours. Multiple users can submit a claim for the same account. Verify the claimant controls the Riot account before approving a request. Approval closes the other pending claims for that account.
+
+Admins can:
 
 - Link a summoner to a Discord user.
 - Unlink a summoner.

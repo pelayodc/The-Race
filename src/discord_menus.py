@@ -211,6 +211,7 @@ class AdminMenu(Menu):
             for section in ("teams", "channels", "roles"):
                 self.button(view, data, section, lambda i, name=section: self.go(i, f"matchmaking:{name}"), row=1)
             self.button(view, data, "queue", lambda i: self.go(i, "matchmaking:queue"), row=2)
+            self.button(view, data, "add_voice_channel", self.add_voice_channel, style=disnake.ButtonStyle.success, row=2)
             from matchmaking import MatchmakingAdminView
             legacy = MatchmakingAdminView(data)
             force = next(c for c in legacy.children if c.custom_id == "admin:matchmaking:force_start")
@@ -487,6 +488,12 @@ class AdminMenu(Menu):
         await self.session.acknowledge(inter)
         data = ensure_admin_state(load_json_data())
         await self.render(inter, detail=role_preferences_admin_embed(data))
+
+    async def add_voice_channel(self, inter):
+        from matchmaking import add_caller_voice_channel_to_queue
+        await self.session.acknowledge(inter)
+        _, notice, _ = await add_caller_voice_channel_to_queue(inter)
+        await self.render(inter, notice)
 
     async def set_role(self, inter, role):
         from matchmaking import set_player_role_preference
