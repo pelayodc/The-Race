@@ -656,9 +656,54 @@ body {
   line-height: 1.4;
 }
 
+.btn-admin {
+  background: rgba(91, 141, 239, 0.18);
+  border-color: #5b8def;
+  color: #a8c7ff;
+}
+
+.result-screen {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.result-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--gold);
+  border-radius: 14px;
+  padding: 16px 20px;
+}
+
+.result-header h2 {
+  font-size: 20px;
+  color: var(--gold-bright);
+}
+
+.result-subtitle {
+  font-size: 13px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.result-teams {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  align-items: start;
+}
+
 @media (max-width: 960px) {
   .draft-board,
-  .lobby-screen {
+  .lobby-screen,
+  .result-teams {
     grid-template-columns: 1fr;
   }
   .topbar {

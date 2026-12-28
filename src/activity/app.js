@@ -13,6 +13,7 @@ const RANK_ICON_NAMES = {
 
 let sessionToken = null;
 let activityChannelId = null;
+let dismissedMatchFinishedAt = null;
 let eventSource = null;
 let currentState = null;
 let timerInterval = null;
@@ -29,6 +30,7 @@ const els = {
   btnJoin: document.getElementById("btn-join"),
   btnLeave: document.getElementById("btn-leave"),
   btnStart: document.getElementById("btn-start"),
+  btnAddVoice: document.getElementById("btn-add-voice"),
   lobbyHint: document.getElementById("lobby-hint"),
   lobbyCount: document.getElementById("lobby-count"),
   lobbyPlayerList: document.getElementById("lobby-player-list"),
@@ -41,6 +43,13 @@ const els = {
   selectOddPolicy: document.getElementById("select-odd-policy"),
   settingsLockNote: document.getElementById("settings-lock-note"),
   draftBoard: document.getElementById("draft-board"),
+  resultScreen: document.getElementById("result-screen"),
+  resultSubtitle: document.getElementById("result-subtitle"),
+  btnBackLobby: document.getElementById("btn-back-lobby"),
+  resultBlueScore: document.getElementById("result-blue-score"),
+  resultRedScore: document.getElementById("result-red-score"),
+  resultTeamOneList: document.getElementById("result-team-one-list"),
+  resultTeamTwoList: document.getElementById("result-team-two-list"),
   turnBanner: document.getElementById("turn-banner"),
   turnText: document.getElementById("turn-text"),
   timerSeconds: document.getElementById("timer-seconds"),
@@ -73,6 +82,7 @@ function showAuthError(title, message) {
   els.authScreen.classList.remove("hidden");
   els.emptyScreen.classList.add("hidden");
   els.draftBoard.classList.add("hidden");
+  els.resultScreen.classList.add("hidden");
   els.turnBanner.classList.add("hidden");
   els.pickOrderBar.classList.add("hidden");
 }
@@ -252,6 +262,7 @@ function renderLobby(state) {
   els.btnJoin.classList.toggle("hidden", inQueue);
   els.btnLeave.classList.toggle("hidden", !inQueue);
   els.btnStart.disabled = !inQueue || !state.canStart;
+  els.btnAddVoice.classList.toggle("hidden", !viewer.isAdmin);
 
   if (!inQueue) {
     els.lobbyHint.textContent = "Join the queue to change settings or start the match.";
@@ -296,6 +307,20 @@ function renderLobby(state) {
   }
 }
 
+function renderLastMatch(lastMatch) {
+  els.resultSubtitle.textContent = lastMatch.note
+    ? `${lastMatch.modeLabel || lastMatch.mode} — ${lastMatch.note}`
+    : `${lastMatch.modeLabel || lastMatch.mode} — Teams have been announced in Discord.`;
+  els.resultBlueScore.textContent = `${lastMatch.teamOneScore ?? 0} pts`;
+  els.resultRedScore.textContent = `${lastMatch.teamTwoScore ?? 0} pts`;
+
+  els.resultTeamOneList.innerHTML = "";
+  (lastMatch.teamOne || []).forEach((p) => els.resultTeamOneList.appendChild(buildPlayerCard(p)));
+
+  els.resultTeamTwoList.innerHTML = "";
+  (lastMatch.teamTwo || []).forEach((p) => els.resultTeamTwoList.appendChild(buildPlayerCard(p)));
+}
+
 function renderState(state) {
   currentState = state;
   els.authScreen.classList.add("hidden");
@@ -305,12 +330,27 @@ function renderState(state) {
     els.draftBoard.classList.add("hidden");
     els.turnBanner.classList.add("hidden");
     els.pickOrderBar.classList.add("hidden");
+
+    const showResult = Boolean(
+      state.lastMatch &&
+      (state.queueCount || 0) === 0 &&
+      state.lastMatch.finishedAt !== dismissedMatchFinishedAt
+    );
+    if (showResult) {
+      els.emptyScreen.classList.add("hidden");
+      els.resultScreen.classList.remove("hidden");
+      renderLastMatch(state.lastMatch);
+      return;
+    }
+
+    els.resultScreen.classList.add("hidden");
     els.emptyScreen.classList.remove("hidden");
     renderLobby(state);
     return;
   }
 
   els.emptyScreen.classList.add("hidden");
+  els.resultScreen.classList.add("hidden");
   els.draftBoard.classList.remove("hidden");
   els.turnBanner.classList.remove("hidden");
   els.pickOrderBar.classList.remove("hidden");
@@ -386,6 +426,19 @@ function bindLobbyEvents() {
   els.btnStart.addEventListener("click", async () => {
     els.btnStart.disabled = true;
     await postAction("/api/match/start", {}, "Could not start match.");
+  });
+
+  els.btnAddVoice.addEventListener("click", async () => {
+    els.btnAddVoice.disabled = true;
+    await postAction("/api/queue/add-voice", { channelId: activityChannelId }, "Could not add voice channel users.");
+    els.btnAddVoice.disabled = false;
+  });
+
+  els.btnBackLobby.addEventListener("click", () => {
+    if (currentState && currentState.lastMatch) {
+      dismissedMatchFinishedAt = currentState.lastMatch.finishedAt || "dismissed";
+    }
+    if (currentState) renderState(currentState);
   });
 
   els.selectMyRole.addEventListener("change", (evt) => {

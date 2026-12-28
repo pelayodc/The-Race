@@ -30,6 +30,7 @@ from linked_accounts import primary_summoner_queue_data
 from matchmaking import (
     _match_start_lock,
     active_matchmaking_queue,
+    add_voice_channel_members_to_queue,
     apply_draft_pick,
     captain_draft_teams,
     discord_role_preferences,
@@ -45,6 +46,7 @@ from matchmaking import (
     players_by_id,
     remove_player_from_matchmaking_draft,
     remove_user_from_matchmaking_queue,
+    resolve_voice_channel_members,
     set_player_role_preference,
     start_matchmaking_queue,
     user_queue_index,
@@ -119,12 +121,38 @@ def _b64decode(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + padding)
 
 
-def create_session_token(user_id, guild_id, display_name="", avatar_url=None, ttl_seconds=SESSION_TTL_SECONDS):
+def _member_is_admin(member, guild):
+    if not member or not guild:
+        return False
+    member_id = getattr(member, "id", None)
+    if member_id is not None and getattr(guild, "owner_id", None) == member_id:
+        return True
+    perms = getattr(member, "guild_permissions", None)
+    return bool(perms and (getattr(perms, "manage_guild", False) or getattr(perms, "administrator", False)))
+
+
+async def _is_guild_admin(guild, user_id):
+    if not guild or not str(user_id).isdigit():
+        return False
+    uid_int = int(user_id)
+    if getattr(guild, "owner_id", None) == uid_int:
+        return True
+    get_member = getattr(guild, "get_member", None)
+    member = get_member(uid_int) if callable(get_member) else None
+    if member is None or getattr(member, "guild_permissions", None) is None:
+        fetched = await get_guild_member(guild, uid_int)
+        if fetched is not None:
+            member = fetched
+    return _member_is_admin(member, guild)
+
+
+def create_session_token(user_id, guild_id, display_name="", avatar_url=None, is_admin=False, ttl_seconds=SESSION_TTL_SECONDS):
     payload = {
         "uid": str(user_id),
         "gid": str(guild_id),
         "name": str(display_name or user_id),
         "avatar": avatar_url,
+        "adm": bool(is_admin),
         "exp": int(time.time()) + ttl_seconds,
     }
     raw = _b64encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
@@ -204,16 +232,30 @@ def _member_avatar_url(guild, user_id, avatar_map=None):
     return _member_avatar_from_obj(member)
 
 
+def _all_relevant_players(json_data):
+    seen = set()
+    result = []
+    sources = [json_data.get("matchmakingQueue") or []]
+    last_match = json_data.get("lastMatchResult") or {}
+    if isinstance(last_match, dict):
+        sources.append(last_match.get("teamOne") or [])
+        sources.append(last_match.get("teamTwo") or [])
+    for group in sources:
+        for player in group:
+            uid_str = player_id(player)
+            if uid_str.isdigit() and uid_str not in seen:
+                seen.add(uid_str)
+                result.append(player)
+    return result
+
+
 async def _resolve_avatar_urls(guild, json_data):
     avatar_map = {}
     if not guild:
         return avatar_map
     now = time.time()
-    queue = json_data.get("matchmakingQueue", [])
-    for player in queue:
+    for player in _all_relevant_players(json_data):
         uid_str = player_id(player)
-        if not uid_str.isdigit():
-            continue
         get_member = getattr(guild, "get_member", None)
         member = get_member(int(uid_str)) if callable(get_member) else None
         if member:
@@ -256,6 +298,33 @@ def _serialize_player(json_data, player, captain_ids, neutral_score, guild=None,
     }
 
 
+def _serialize_last_match(json_data, guild=None, avatar_map=None):
+    last_match = json_data.get("lastMatchResult")
+    if not isinstance(last_match, dict):
+        return None
+    team_one_raw = last_match.get("teamOne") or []
+    team_two_raw = last_match.get("teamTwo") or []
+    if not team_one_raw and not team_two_raw:
+        return None
+    all_players = team_one_raw + team_two_raw
+    neutral_score = neutral_unlinked_score(all_players)
+    captain_ids = {str(cid) for cid in (last_match.get("captainIds") or [])}
+    team_one = [_serialize_player(json_data, p, captain_ids, neutral_score, guild=guild, avatar_map=avatar_map) for p in team_one_raw]
+    team_two = [_serialize_player(json_data, p, captain_ids, neutral_score, guild=guild, avatar_map=avatar_map) for p in team_two_raw]
+    mode = last_match.get("mode") or effective_matchmaking_team_mode(json_data)
+    return {
+        "mode": mode,
+        "modeLabel": team_mode_label(mode, json_data),
+        "finishedAt": last_match.get("finishedAt"),
+        "note": last_match.get("note"),
+        "captainIds": sorted(captain_ids),
+        "teamOne": team_one,
+        "teamTwo": team_two,
+        "teamOneScore": last_match.get("teamOneScore", sum(p["score"] for p in team_one)),
+        "teamTwoScore": last_match.get("teamTwoScore", sum(p["score"] for p in team_two)),
+    }
+
+
 def _serialize_settings(json_data):
     return {
         "teamMode": effective_matchmaking_team_mode(json_data),
@@ -275,7 +344,7 @@ def _serialize_settings(json_data):
     }
 
 
-def build_draft_payload(json_data, viewer_id=None, guild=None, avatar_map=None):
+def build_draft_payload(json_data, viewer_id=None, guild=None, avatar_map=None, viewer_is_admin=False):
     ensure_matchmaking_state(json_data)
     queue = json_data.get("matchmakingQueue", [])
     draft = json_data.get("matchmakingDraft")
@@ -299,12 +368,14 @@ def build_draft_payload(json_data, viewer_id=None, guild=None, avatar_map=None):
         "roleSource": effective_matchmaking_role_source(json_data),
         "settings": _serialize_settings(json_data),
         "canStart": bool(not draft and 2 <= len(queue) <= 10),
+        "lastMatch": None if draft else _serialize_last_match(json_data, guild=guild, avatar_map=avatar_map),
         "serverTime": datetime.now(timezone.utc).timestamp(),
         "draft": None,
         "viewer": {
             "userId": viewer_str,
             "inQueue": in_queue,
             "myRole": my_role,
+            "isAdmin": bool(viewer_is_admin),
             "isCaptain": False,
             "isYourTurn": False,
         },
@@ -351,11 +422,11 @@ def build_draft_payload(json_data, viewer_id=None, guild=None, avatar_map=None):
     return base
 
 
-async def build_draft_payload_async(json_data, viewer_id=None, guild=None):
+async def build_draft_payload_async(json_data, viewer_id=None, guild=None, viewer_is_admin=False):
     ensure_matchmaking_state(json_data)
-    has_players = bool(json_data.get("matchmakingQueue"))
+    has_players = bool(json_data.get("matchmakingQueue") or json_data.get("lastMatchResult"))
     avatar_map = await _resolve_avatar_urls(guild, json_data) if has_players else {}
-    return build_draft_payload(json_data, viewer_id=viewer_id, guild=guild, avatar_map=avatar_map)
+    return build_draft_payload(json_data, viewer_id=viewer_id, guild=guild, avatar_map=avatar_map, viewer_is_admin=viewer_is_admin)
 
 
 def _format_sse(event_name, payload):
@@ -366,16 +437,20 @@ async def broadcast_draft_update(json_data=None):
     if not _sse_subscribers:
         return
     json_data = ensure_matchmaking_state(json_data or load_json_data())
-    has_players = bool(json_data.get("matchmakingQueue"))
+    has_players = bool(json_data.get("matchmakingQueue") or json_data.get("lastMatchResult"))
     stale = []
     avatar_cache_by_guild = {}
     for sub in list(_sse_subscribers):
-        response, viewer_id, guild_id = sub
+        if len(sub) == 4:
+            response, viewer_id, guild_id, is_admin = sub
+        else:
+            response, viewer_id, guild_id = sub
+            is_admin = False
         guild = resolve_authorized_guild(guild_id)
         if guild and guild.id not in avatar_cache_by_guild:
             avatar_cache_by_guild[guild.id] = await _resolve_avatar_urls(guild, json_data) if has_players else {}
         avatar_map = avatar_cache_by_guild.get(guild.id) if guild else None
-        payload = build_draft_payload(json_data, viewer_id=viewer_id, guild=guild, avatar_map=avatar_map)
+        payload = build_draft_payload(json_data, viewer_id=viewer_id, guild=guild, avatar_map=avatar_map, viewer_is_admin=is_admin)
         try:
             await response.write(_format_sse("draft", payload))
         except (ConnectionResetError, RuntimeError, OSError):
@@ -457,13 +532,15 @@ async def handle_token(request):
         return web.json_response({"error": "not_guild_member"}, status=403)
 
     display_name = getattr(member, "display_name", None) or user_data.get("global_name") or user_data.get("username") or user_id
-    token = create_session_token(user_id, guild_id, display_name=display_name)
+    is_admin = _member_is_admin(member, guild) or await _is_guild_admin(guild, user_id)
+    token = create_session_token(user_id, guild_id, display_name=display_name, is_admin=is_admin)
     return web.json_response({
         "access_token": access_token,
         "session_token": token,
         "user": {
             "id": user_id,
             "displayName": display_name,
+            "isAdmin": is_admin,
         },
         "guildId": str(guild_id),
     })
@@ -474,7 +551,7 @@ async def handle_get_draft(request):
     if error_response:
         return error_response
     json_data = ensure_matchmaking_state(load_json_data())
-    payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild)
+    payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild, viewer_is_admin=bool(session.get("adm")))
     return web.json_response(payload)
 
 
@@ -522,7 +599,7 @@ async def handle_pick_draft(request):
             await send_temporary_public_message(channel, finish_message)
 
     await broadcast_draft_update(json_data)
-    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild)
+    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild, viewer_is_admin=bool(session.get("adm")))
     return web.json_response({
         "ok": True,
         "message": message,
@@ -548,10 +625,15 @@ async def handle_draft_stream(request):
     )
     await response.prepare(request)
 
-    sub = (response, session["uid"], session["gid"])
+    sub = (response, session["uid"], session["gid"], bool(session.get("adm")))
     _sse_subscribers.add(sub)
     try:
-        initial = await build_draft_payload_async(ensure_matchmaking_state(load_json_data()), viewer_id=session["uid"], guild=guild)
+        initial = await build_draft_payload_async(
+            ensure_matchmaking_state(load_json_data()),
+            viewer_id=session["uid"],
+            guild=guild,
+            viewer_is_admin=bool(session.get("adm")),
+        )
         await response.write(_format_sse("draft", initial))
         while True:
             await asyncio.sleep(SSE_KEEPALIVE_SECONDS)
@@ -643,7 +725,7 @@ async def handle_queue_join(request):
         details={"source": "activity"},
     )
     await broadcast_draft_update(json_data)
-    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild)
+    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild, viewer_is_admin=bool(session.get("adm")))
     return web.json_response({"ok": True, "message": message, "state": state_payload})
 
 
@@ -683,7 +765,7 @@ async def handle_queue_leave(request):
         message = t(json_data, "matchmaking.left")
 
     await broadcast_draft_update(json_data)
-    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild)
+    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild, viewer_is_admin=bool(session.get("adm")))
     return web.json_response({"ok": True, "message": message, "state": state_payload})
 
 
@@ -724,7 +806,7 @@ async def handle_update_role(request):
     await refresh_configured_matchmaking_message(json_data)
     await refresh_configured_admin_message(json_data)
     await broadcast_draft_update(json_data)
-    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild)
+    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild, viewer_is_admin=bool(session.get("adm")))
     return web.json_response({"ok": True, "message": message, "state": state_payload})
 
 
@@ -796,7 +878,7 @@ async def handle_update_settings(request):
     await refresh_configured_matchmaking_message(json_data)
     await refresh_configured_admin_message(json_data)
     await broadcast_draft_update(json_data)
-    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild)
+    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild, viewer_is_admin=bool(session.get("adm")))
     return web.json_response({"ok": True, "message": "Settings updated.", "state": state_payload})
 
 
@@ -833,7 +915,56 @@ async def handle_start_match(request):
             await send_temporary_public_message(channel, message)
 
     await broadcast_draft_update(json_data)
-    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild)
+    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild, viewer_is_admin=bool(session.get("adm")))
+    return web.json_response({"ok": True, "message": message, "state": state_payload})
+
+
+async def handle_add_voice_channel(request):
+    session, guild, error_response = _authenticate_request(request)
+    if error_response:
+        return error_response
+
+    is_admin = await _is_guild_admin(guild, session["uid"])
+    if not is_admin:
+        return web.json_response({"error": "admin_required"}, status=403)
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    fallback_channel_id = str(body.get("channelId") or "").strip() or None
+
+    json_data = ensure_matchmaking_state(load_json_data())
+    if _match_start_lock.locked():
+        return web.json_response({"error": t(json_data, "menus.busy")}, status=409)
+
+    voice_channel = _resolve_member_voice_channel(guild, session["uid"], fallback_channel_id=fallback_channel_id)
+    if voice_channel is None:
+        return web.json_response({"error": t(json_data, "matchmaking.admin_need_voice")}, status=409)
+
+    members = await resolve_voice_channel_members(guild, voice_channel)
+    json_data = ensure_matchmaking_state(load_json_data())
+    if _match_start_lock.locked():
+        return web.json_response({"error": t(json_data, "menus.busy")}, status=409)
+
+    success, message, details = add_voice_channel_members_to_queue(json_data, voice_channel, members)
+    if details["added"] > 0 or details["alreadyQueued"] > 0:
+        writeToJsonFile(jsonFile, json_data)
+        await refresh_configured_matchmaking_message(json_data)
+        await refresh_configured_admin_message(json_data)
+
+    log_event(
+        "matchmaking_add_voice_channel",
+        actor={"actorId": session["uid"], "actorName": session.get("name", session["uid"])},
+        status="success" if success else "error",
+        summary=message,
+        details={"voiceChannelId": voice_channel.id, "source": "activity", **details},
+    )
+    if not success:
+        return web.json_response({"error": message}, status=409)
+
+    await broadcast_draft_update(json_data)
+    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild, viewer_is_admin=True)
     return web.json_response({"ok": True, "message": message, "state": state_payload})
 
 
@@ -856,6 +987,7 @@ def create_activity_app():
     app.router.add_get("/api/draft/stream", handle_draft_stream)
     app.router.add_post("/api/queue/join", handle_queue_join)
     app.router.add_post("/api/queue/leave", handle_queue_leave)
+    app.router.add_post("/api/queue/add-voice", handle_add_voice_channel)
     app.router.add_post("/api/settings/role", handle_update_role)
     app.router.add_post("/api/settings", handle_update_settings)
     app.router.add_post("/api/match/start", handle_start_match)
@@ -881,7 +1013,8 @@ async def start_activity_server():
 
 async def stop_activity_server():
     global _runner, _site
-    for response, _uid, _gid in list(_sse_subscribers):
+    for sub in list(_sse_subscribers):
+        response = sub[0]
         try:
             await response.write_eof()
         except Exception:

@@ -334,3 +334,86 @@ async def test_activity_lobby_endpoints(monkeypatch):
         assert leave_data["state"]["queueCount"] == 1
 
 
+@pytest.mark.asyncio
+async def test_admin_add_voice_and_last_match_payload(monkeypatch):
+    activity_server._avatar_cache.clear()
+    voice_members = [
+        SimpleNamespace(id=10, display_name="Admin10", bot=False),
+        SimpleNamespace(id=11, display_name="Member11", bot=False),
+    ]
+    voice_ch = SimpleNamespace(id=777, mention="#Voice", voice_states={10: object(), 11: object()}, members=voice_members)
+
+    admin_member = SimpleNamespace(
+        id=10,
+        display_name="Admin10",
+        voice=SimpleNamespace(channel=voice_ch),
+        guild_permissions=SimpleNamespace(manage_guild=True, administrator=False),
+        display_avatar=SimpleNamespace(url="https://cdn.discordapp.com/avatars/10/a.png"),
+    )
+    normal_member = SimpleNamespace(
+        id=20,
+        display_name="Normal20",
+        voice=None,
+        guild_permissions=SimpleNamespace(manage_guild=False, administrator=False),
+        display_avatar=SimpleNamespace(url="https://cdn.discordapp.com/avatars/20/a.png"),
+    )
+    members_by_id = {10: admin_member, 20: normal_member, 11: voice_members[1]}
+    allowed_guild = SimpleNamespace(
+        id=1,
+        owner_id=999,
+        voice_channels=[voice_ch],
+        get_member=lambda uid: members_by_id.get(int(uid)),
+        get_channel=lambda cid: None,
+    )
+    monkeypatch.setenv("DISCORD_GUILD_ID", "1")
+    monkeypatch.setattr(type(activity_server.bot), "guilds", property(lambda self: [allowed_guild]))
+
+    store = {
+        "botLanguage": "en",
+        "matchmakingQueue": [],
+        "matchmakingDraft": None,
+        "lastMatchResult": {
+            "mode": "captains",
+            "finishedAt": "2026-12-28T18:00:00+00:00",
+            "captainIds": ["10", "20"],
+            "teamOne": [_player(10, 1500, name="Admin10")],
+            "teamTwo": [_player(20, 1400, name="Normal20")],
+            "teamOneScore": 1500,
+            "teamTwoScore": 1400,
+            "note": None,
+        },
+    }
+    monkeypatch.setattr(activity_server, "load_json_data", lambda: store)
+    monkeypatch.setattr(activity_server, "writeToJsonFile", lambda path, data: store.update(data))
+    monkeypatch.setattr(activity_server, "refresh_configured_matchmaking_message", AsyncMock())
+    monkeypatch.setattr(activity_server, "refresh_configured_admin_message", AsyncMock())
+    monkeypatch.setattr(activity_server, "log_event", lambda *a, **k: None)
+    monkeypatch.setattr(activity_server, "primary_summoner_queue_data", lambda data, uid: {"score": 500})
+    monkeypatch.setattr(activity_server, "get_guild_member", AsyncMock(side_effect=lambda g, uid: members_by_id.get(int(uid))))
+
+    app = activity_server.create_activity_app()
+    async with TestClient(TestServer(app)) as client:
+        admin_tok = activity_server.create_session_token("10", "1", display_name="Admin10", is_admin=True)
+        normal_tok = activity_server.create_session_token("20", "1", display_name="Normal20", is_admin=False)
+
+        # GET /api/draft exposes lastMatch and viewer.isAdmin
+        draft_data = await (await client.get("/api/draft", headers={"Authorization": f"Bearer {admin_tok}"})).json()
+        assert draft_data["viewer"]["isAdmin"] is True
+        assert draft_data["lastMatch"]["mode"] == "captains"
+        assert draft_data["lastMatch"]["teamOneScore"] == 1500
+        assert draft_data["lastMatch"]["teamOne"][0]["avatarUrl"] == "https://cdn.discordapp.com/avatars/10/a.png"
+        assert draft_data["lastMatch"]["teamTwo"][0]["displayName"] == "Normal20"
+
+        # Non-admin rejected with 403
+        denied = await client.post("/api/queue/add-voice", headers={"Authorization": f"Bearer {normal_tok}"}, json={})
+        assert denied.status == 403
+
+        # Admin adds everyone from their voice channel
+        ok = await client.post("/api/queue/add-voice", headers={"Authorization": f"Bearer {admin_tok}"}, json={})
+        assert ok.status == 200
+        ok_data = await ok.json()
+        assert ok_data["ok"] is True
+        assert ok_data["state"]["queueCount"] == 2
+
+
+
