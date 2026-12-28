@@ -191,3 +191,53 @@ async def test_activity_http_endpoints_and_sse(monkeypatch):
         assert chunk.decode("utf-8").startswith("event: draft")
         assert json.loads(data_line.decode("utf-8").removeprefix("data: "))["active"] is True
         stream_resp.close()
+
+
+@pytest.mark.asyncio
+async def test_resolve_avatars_fetches_uncached_members_and_caches(monkeypatch):
+    activity_server._avatar_cache.clear()
+    fetched_ids = []
+
+    async def fake_get_guild_member(guild, uid):
+        fetched_ids.append(str(uid))
+        return SimpleNamespace(
+            id=int(uid),
+            display_avatar=SimpleNamespace(url=f"https://cdn.discordapp.com/avatars/{uid}/fetched.png"),
+        )
+
+    monkeypatch.setattr(activity_server, "get_guild_member", fake_get_guild_member)
+    fake_guild = SimpleNamespace(
+        id=42,
+        get_member=lambda uid: (
+            SimpleNamespace(display_avatar=SimpleNamespace(url="https://cdn.discordapp.com/avatars/1/cached.png"))
+            if uid == 1
+            else None
+        ),
+    )
+    data = {
+        "botLanguage": "en",
+        "matchmakingQueue": [_player(1, 500), _player(2, 520), _player(3, 480)],
+        "matchmakingDraft": {
+            "captainIds": ["1", "2"],
+            "teamOne": ["1"],
+            "teamTwo": ["2"],
+            "remainingPlayerIds": ["3"],
+            "turnCaptainId": "1",
+            "pickOrder": ["1"],
+            "pickIndex": 0,
+            "lastTurnAt": 1000.0,
+        },
+    }
+
+    payload = await activity_server.build_draft_payload_async(data, viewer_id="1", guild=fake_guild)
+    assert payload["draft"]["teamOne"][0]["avatarUrl"] == "https://cdn.discordapp.com/avatars/1/cached.png"
+    assert payload["draft"]["teamTwo"][0]["avatarUrl"] == "https://cdn.discordapp.com/avatars/2/fetched.png"
+    assert payload["draft"]["remainingPlayers"][0]["avatarUrl"] == "https://cdn.discordapp.com/avatars/3/fetched.png"
+    assert fetched_ids == ["2", "3"]
+
+    # Second call should reuse TTL cache without re-fetching uncached members
+    payload_again = await activity_server.build_draft_payload_async(data, viewer_id="1", guild=fake_guild)
+    assert payload_again["draft"]["teamTwo"][0]["avatarUrl"] == "https://cdn.discordapp.com/avatars/2/fetched.png"
+    assert fetched_ids == ["2", "3"]
+    activity_server._avatar_cache.clear()
+
