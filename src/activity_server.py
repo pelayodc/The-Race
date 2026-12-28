@@ -11,26 +11,62 @@ from pathlib import Path
 
 from aiohttp import ClientSession, web
 
-from bot_runtime import CAPTAIN_DRAFT_TIMEOUT_SECONDS, bot
-from discord_helpers import get_guild_member, send_temporary_public_message
+from bot_runtime import (
+    CAPTAIN_DRAFT_TIMEOUT_SECONDS,
+    MATCHMAKING_ODD_PLAYER_POLICIES,
+    MATCHMAKING_ROLE_MODES,
+    MATCHMAKING_ROLE_SOURCES,
+    MATCHMAKING_ROLES,
+    MATCHMAKING_TEAM_MODES,
+    bot,
+)
+from discord_helpers import (
+    get_guild_member,
+    public_matchmaking_announcement,
+    send_temporary_public_message,
+)
+from i18n import t
+from linked_accounts import primary_summoner_queue_data
 from matchmaking import (
+    _match_start_lock,
+    active_matchmaking_queue,
     apply_draft_pick,
     captain_draft_teams,
+    discord_role_preferences,
     effective_matchmaking_role_mode,
     effective_matchmaking_role_source,
     effective_matchmaking_team_mode,
     finish_captain_draft_if_complete,
+    is_draft_complete,
     neutral_unlinked_score,
     player_id,
     player_role_label,
     player_score,
     players_by_id,
+    remove_player_from_matchmaking_draft,
+    remove_user_from_matchmaking_queue,
+    set_player_role_preference,
+    start_matchmaking_queue,
+    user_queue_index,
 )
 from persistent_messages import (
     refresh_configured_admin_message,
     refresh_configured_matchmaking_message,
 )
-from state import ensure_matchmaking_state, guild_is_allowed, load_json_data, matchmaking_channel_id
+from state import (
+    effective_matchmaking_separate_channels,
+    effective_odd_players_policy,
+    ensure_matchmaking_state,
+    guild_is_allowed,
+    load_json_data,
+    matchmaking_channel_id,
+    normalize_matchmaking_role,
+    odd_players_policy_label,
+    role_label,
+    role_mode_label,
+    role_source_label,
+    team_mode_label,
+)
 from utils.auditUtils import log_event
 from utils.commonUtils import Rank, assetPath, jsonFile
 from utils.jsonUtils import writeToJsonFile
@@ -220,20 +256,55 @@ def _serialize_player(json_data, player, captain_ids, neutral_score, guild=None,
     }
 
 
+def _serialize_settings(json_data):
+    return {
+        "teamMode": effective_matchmaking_team_mode(json_data),
+        "teamModeForced": json_data.get("matchmakingTeamModeForced") if json_data.get("matchmakingTeamModeForced") in MATCHMAKING_TEAM_MODES else None,
+        "roleMode": effective_matchmaking_role_mode(json_data),
+        "roleSource": effective_matchmaking_role_source(json_data),
+        "separateChannels": effective_matchmaking_separate_channels(json_data),
+        "separateChannelsForced": json_data.get("matchmakingSeparateChannelsForced"),
+        "oddPlayersPolicy": effective_odd_players_policy(json_data),
+        "options": {
+            "teamModes": [{"value": m, "label": team_mode_label(m, json_data)} for m in MATCHMAKING_TEAM_MODES],
+            "roleModes": [{"value": m, "label": role_mode_label(m, json_data)} for m in MATCHMAKING_ROLE_MODES],
+            "roleSources": [{"value": s, "label": role_source_label(s, json_data)} for s in MATCHMAKING_ROLE_SOURCES],
+            "oddPolicies": [{"value": p, "label": odd_players_policy_label(p, json_data)} for p in MATCHMAKING_ODD_PLAYER_POLICIES],
+            "roles": [{"value": r, "label": role_label(r, json_data)} for r in MATCHMAKING_ROLES],
+        },
+    }
+
+
 def build_draft_payload(json_data, viewer_id=None, guild=None, avatar_map=None):
     ensure_matchmaking_state(json_data)
     queue = json_data.get("matchmakingQueue", [])
     draft = json_data.get("matchmakingDraft")
+    neutral_score = neutral_unlinked_score(queue)
+    captain_ids = {str(cid) for cid in draft.get("captainIds", [])} if draft else set()
+    queue_data = [_serialize_player(json_data, p, captain_ids, neutral_score, guild=guild, avatar_map=avatar_map) for p in queue]
+
+    viewer_str = str(viewer_id) if viewer_id else None
+    in_queue = bool(viewer_str and user_queue_index(queue, viewer_str) is not None)
+    my_role = None
+    if viewer_str:
+        pref = discord_role_preferences(json_data, viewer_str)
+        my_role = normalize_matchmaking_role(pref.get("playerRole"))
+
     base = {
         "active": bool(draft),
         "queueCount": len(queue),
+        "queue": queue_data,
         "teamMode": effective_matchmaking_team_mode(json_data),
         "roleMode": effective_matchmaking_role_mode(json_data),
         "roleSource": effective_matchmaking_role_source(json_data),
+        "settings": _serialize_settings(json_data),
+        "canStart": bool(not draft and 2 <= len(queue) <= 10),
         "serverTime": datetime.now(timezone.utc).timestamp(),
         "draft": None,
         "viewer": {
-            "userId": str(viewer_id) if viewer_id else None,
+            "userId": viewer_str,
+            "inQueue": in_queue,
+            "myRole": my_role,
             "isCaptain": False,
             "isYourTurn": False,
         },
@@ -242,8 +313,6 @@ def build_draft_payload(json_data, viewer_id=None, guild=None, avatar_map=None):
         return base
 
     by_id = players_by_id(queue)
-    neutral_score = neutral_unlinked_score(queue)
-    captain_ids = {str(cid) for cid in draft.get("captainIds", [])}
     team_one, team_two = captain_draft_teams(json_data)
     remaining = [
         by_id[str(uid)]
@@ -274,19 +343,18 @@ def build_draft_payload(json_data, viewer_id=None, guild=None, avatar_map=None):
         "teamTwoScore": sum(p["score"] for p in team_two_data),
         "remainingPlayers": remaining_data,
     }
-    if viewer_id:
-        viewer_str = str(viewer_id)
-        base["viewer"] = {
-            "userId": viewer_str,
+    if viewer_str:
+        base["viewer"].update({
             "isCaptain": viewer_str in captain_ids,
             "isYourTurn": turn_captain_id is not None and viewer_str == turn_captain_id,
-        }
+        })
     return base
 
 
 async def build_draft_payload_async(json_data, viewer_id=None, guild=None):
     ensure_matchmaking_state(json_data)
-    avatar_map = await _resolve_avatar_urls(guild, json_data) if json_data.get("matchmakingDraft") else {}
+    has_players = bool(json_data.get("matchmakingQueue"))
+    avatar_map = await _resolve_avatar_urls(guild, json_data) if has_players else {}
     return build_draft_payload(json_data, viewer_id=viewer_id, guild=guild, avatar_map=avatar_map)
 
 
@@ -298,13 +366,14 @@ async def broadcast_draft_update(json_data=None):
     if not _sse_subscribers:
         return
     json_data = ensure_matchmaking_state(json_data or load_json_data())
+    has_players = bool(json_data.get("matchmakingQueue"))
     stale = []
     avatar_cache_by_guild = {}
     for sub in list(_sse_subscribers):
         response, viewer_id, guild_id = sub
         guild = resolve_authorized_guild(guild_id)
         if guild and guild.id not in avatar_cache_by_guild:
-            avatar_cache_by_guild[guild.id] = await _resolve_avatar_urls(guild, json_data) if json_data.get("matchmakingDraft") else {}
+            avatar_cache_by_guild[guild.id] = await _resolve_avatar_urls(guild, json_data) if has_players else {}
         avatar_map = avatar_cache_by_guild.get(guild.id) if guild else None
         payload = build_draft_payload(json_data, viewer_id=viewer_id, guild=guild, avatar_map=avatar_map)
         try:
@@ -494,6 +563,280 @@ async def handle_draft_stream(request):
     return response
 
 
+def _resolve_member_voice_channel(guild, user_id, fallback_channel_id=None):
+    if not guild or not str(user_id).isdigit():
+        return None
+    uid_int = int(user_id)
+    get_member = getattr(guild, "get_member", None)
+    cached_member = get_member(uid_int) if callable(get_member) else None
+    voice = getattr(cached_member, "voice", None) if cached_member else None
+    if voice and getattr(voice, "channel", None):
+        return voice.channel
+
+    for channel in getattr(guild, "voice_channels", []) or []:
+        voice_states = getattr(channel, "voice_states", None)
+        if isinstance(voice_states, dict) and uid_int in voice_states:
+            return channel
+        if any(getattr(m, "id", None) == uid_int for m in (getattr(channel, "members", None) or [])):
+            return channel
+
+    if fallback_channel_id and str(fallback_channel_id).isdigit():
+        get_channel = getattr(guild, "get_channel", None)
+        ch = get_channel(int(fallback_channel_id)) if callable(get_channel) else None
+        if ch and hasattr(ch, "voice_states"):
+            return ch
+    return None
+
+
+async def handle_queue_join(request):
+    session, guild, error_response = _authenticate_request(request)
+    if error_response:
+        return error_response
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    fallback_channel_id = str(body.get("channelId") or "").strip() or None
+
+    json_data = ensure_matchmaking_state(load_json_data())
+    if _match_start_lock.locked():
+        return web.json_response({"error": t(json_data, "menus.busy")}, status=409)
+    if json_data.get("matchmakingDraft"):
+        return web.json_response({"error": t(json_data, "matchmaking.draft_active_join")}, status=409)
+
+    voice_channel = _resolve_member_voice_channel(guild, session["uid"], fallback_channel_id=fallback_channel_id)
+    if voice_channel is None:
+        return web.json_response({"error": t(json_data, "matchmaking.need_voice")}, status=409)
+
+    member = await get_guild_member(guild, session["uid"])
+    display_name = getattr(member, "display_name", None) or session.get("name") or session["uid"]
+    member_id = getattr(member, "id", None) or int(session["uid"])
+
+    queue = json_data["matchmakingQueue"]
+    index = user_queue_index(queue, member_id)
+    if index is not None:
+        queue[index]["displayName"] = display_name
+        queue[index]["voiceChannelId"] = voice_channel.id
+        queue[index].update(primary_summoner_queue_data(json_data, member_id))
+        message = t(json_data, "matchmaking.voice_updated")
+    else:
+        if len(queue) >= 10:
+            return web.json_response({"error": t(json_data, "matchmaking.queue_full")}, status=409)
+        player = {
+            "userId": member_id,
+            "displayName": display_name,
+            "voiceChannelId": voice_channel.id,
+        }
+        player.update(primary_summoner_queue_data(json_data, member_id))
+        queue.append(player)
+        message = t(json_data, "matchmaking.joined")
+
+    writeToJsonFile(jsonFile, json_data)
+    await refresh_configured_matchmaking_message(json_data)
+    await refresh_configured_admin_message(json_data)
+    log_event(
+        "matchmaking_join",
+        actor={"actorId": session["uid"], "actorName": display_name},
+        status="success",
+        summary=message,
+        details={"source": "activity"},
+    )
+    await broadcast_draft_update(json_data)
+    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild)
+    return web.json_response({"ok": True, "message": message, "state": state_payload})
+
+
+async def handle_queue_leave(request):
+    session, guild, error_response = _authenticate_request(request)
+    if error_response:
+        return error_response
+
+    json_data = ensure_matchmaking_state(load_json_data())
+    if _match_start_lock.locked():
+        return web.json_response({"error": t(json_data, "menus.busy")}, status=409)
+    if not remove_user_from_matchmaking_queue(json_data, session["uid"]):
+        return web.json_response({"error": t(json_data, "matchmaking.not_in_queue")}, status=409)
+
+    draft_changed, draft_cancelled = remove_player_from_matchmaking_draft(json_data, session["uid"])
+    finished_message = None
+    if json_data.get("matchmakingDraft") and is_draft_complete(json_data):
+        _ok, finished_message, json_data = await finish_captain_draft_if_complete(guild, json_data)
+    else:
+        writeToJsonFile(jsonFile, json_data)
+
+    await refresh_configured_matchmaking_message(json_data)
+    await refresh_configured_admin_message(json_data)
+    if finished_message:
+        channel_id = matchmaking_channel_id(json_data)
+        channel = guild.get_channel(int(channel_id)) if channel_id else None
+        if channel:
+            await send_temporary_public_message(channel, finished_message)
+
+    actor = {"actorId": session["uid"], "actorName": session.get("name", session["uid"])}
+    log_event("matchmaking_leave", actor=actor, status="success", summary="User left matchmaking queue.", details={"source": "activity"})
+    if draft_cancelled:
+        message = t(json_data, "matchmaking.left_cancelled")
+    elif draft_changed:
+        message = t(json_data, "matchmaking.left_removed")
+    else:
+        message = t(json_data, "matchmaking.left")
+
+    await broadcast_draft_update(json_data)
+    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild)
+    return web.json_response({"ok": True, "message": message, "state": state_payload})
+
+
+async def handle_update_role(request):
+    session, guild, error_response = _authenticate_request(request)
+    if error_response:
+        return error_response
+
+    try:
+        body = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        return web.json_response({"error": "invalid_json"}, status=400)
+
+    json_data = ensure_matchmaking_state(load_json_data())
+    if user_queue_index(json_data["matchmakingQueue"], session["uid"]) is None:
+        return web.json_response({"error": t(json_data, "matchmaking.only_queued_change")}, status=403)
+
+    role = str(body.get("role") or "").strip().lower()
+    if role not in MATCHMAKING_ROLES:
+        return web.json_response({"error": "invalid_role"}, status=400)
+
+    member = await get_guild_member(guild, session["uid"])
+    if not member:
+        from types import SimpleNamespace
+        member = SimpleNamespace(id=int(session["uid"]), display_name=session.get("name", session["uid"]), name=session.get("name", session["uid"]))
+
+    set_player_role_preference(json_data, member, role, "player")
+    writeToJsonFile(jsonFile, json_data)
+    label = role_label(role, json_data)
+    message = t(json_data, "matchmaking.my_role_saved", role=label)
+    log_event(
+        "matchmaking_player_role_selected",
+        actor={"actorId": session["uid"], "actorName": session.get("name", session["uid"])},
+        status="success",
+        summary=f"Player role set to {label}.",
+        details={"role": role, "source": "activity"},
+    )
+    await refresh_configured_matchmaking_message(json_data)
+    await refresh_configured_admin_message(json_data)
+    await broadcast_draft_update(json_data)
+    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild)
+    return web.json_response({"ok": True, "message": message, "state": state_payload})
+
+
+async def handle_update_settings(request):
+    session, guild, error_response = _authenticate_request(request)
+    if error_response:
+        return error_response
+
+    try:
+        body = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        return web.json_response({"error": "invalid_json"}, status=400)
+
+    json_data = ensure_matchmaking_state(load_json_data())
+    if user_queue_index(json_data["matchmakingQueue"], session["uid"]) is None:
+        return web.json_response({"error": t(json_data, "matchmaking.only_queued_change")}, status=403)
+
+    changed = {}
+    if "teamMode" in body:
+        val = str(body["teamMode"])
+        if val not in MATCHMAKING_TEAM_MODES:
+            return web.json_response({"error": "invalid_team_mode"}, status=400)
+        if json_data.get("matchmakingDraft"):
+            return web.json_response({"error": t(json_data, "matchmaking.team_mode_draft_locked")}, status=409)
+        if json_data.get("matchmakingTeamModeForced") in MATCHMAKING_TEAM_MODES:
+            return web.json_response({"error": t(json_data, "matchmaking.team_locked_admin", lock=team_mode_label(json_data["matchmakingTeamModeForced"], json_data))}, status=403)
+        json_data["matchmakingTeamMode"] = val
+        changed["teamMode"] = val
+
+    if "roleMode" in body:
+        val = str(body["roleMode"])
+        if val not in MATCHMAKING_ROLE_MODES:
+            return web.json_response({"error": "invalid_role_mode"}, status=400)
+        json_data["matchmakingRoleMode"] = val
+        changed["roleMode"] = val
+
+    if "roleSource" in body:
+        val = str(body["roleSource"])
+        if val not in MATCHMAKING_ROLE_SOURCES:
+            return web.json_response({"error": "invalid_role_source"}, status=400)
+        json_data["matchmakingRoleSource"] = val
+        changed["roleSource"] = val
+
+    if "oddPlayersPolicy" in body:
+        val = str(body["oddPlayersPolicy"])
+        if val not in MATCHMAKING_ODD_PLAYER_POLICIES:
+            return web.json_response({"error": "invalid_odd_policy"}, status=400)
+        json_data["matchmakingOddPlayersPolicy"] = val
+        changed["oddPlayersPolicy"] = val
+
+    if "separateChannels" in body:
+        if json_data.get("matchmakingSeparateChannelsForced") is not None:
+            return web.json_response({"error": "voice_mode_locked"}, status=403)
+        val = bool(body["separateChannels"])
+        json_data["matchmakingSeparateChannels"] = val
+        changed["separateChannels"] = val
+
+    if not changed:
+        return web.json_response({"error": "no_settings_provided"}, status=400)
+
+    writeToJsonFile(jsonFile, json_data)
+    log_event(
+        "matchmaking_settings_updated",
+        actor={"actorId": session["uid"], "actorName": session.get("name", session["uid"])},
+        status="success",
+        summary=f"Updated settings: {', '.join(changed.keys())}.",
+        details={**changed, "source": "activity"},
+    )
+    await refresh_configured_matchmaking_message(json_data)
+    await refresh_configured_admin_message(json_data)
+    await broadcast_draft_update(json_data)
+    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild)
+    return web.json_response({"ok": True, "message": "Settings updated.", "state": state_payload})
+
+
+async def handle_start_match(request):
+    session, guild, error_response = _authenticate_request(request)
+    if error_response:
+        return error_response
+
+    json_data = ensure_matchmaking_state(load_json_data())
+    queue = await active_matchmaking_queue(guild, json_data)
+    if user_queue_index(queue, session["uid"]) is None:
+        writeToJsonFile(jsonFile, json_data)
+        await refresh_configured_matchmaking_message(json_data)
+        await refresh_configured_admin_message(json_data)
+        return web.json_response({"error": t(json_data, "matchmaking.only_queued_start")}, status=403)
+
+    success, message, json_data = await start_matchmaking_queue(guild, json_data, session["uid"])
+    await refresh_configured_matchmaking_message(json_data)
+    await refresh_configured_admin_message(json_data)
+    log_event(
+        "matchmaking_start",
+        actor={"actorId": session["uid"], "actorName": session.get("name", session["uid"])},
+        status="success" if success else "error",
+        summary=message,
+        details={"mode": effective_matchmaking_team_mode(json_data), "source": "activity"},
+    )
+    if not success:
+        return web.json_response({"error": message}, status=409)
+
+    if public_matchmaking_announcement(message):
+        channel_id = matchmaking_channel_id(json_data)
+        channel = guild.get_channel(int(channel_id)) if channel_id else None
+        if channel:
+            await send_temporary_public_message(channel, message)
+
+    await broadcast_draft_update(json_data)
+    state_payload = await build_draft_payload_async(json_data, viewer_id=session["uid"], guild=guild)
+    return web.json_response({"ok": True, "message": message, "state": state_payload})
+
+
 @web.middleware
 async def no_cache_middleware(request, handler):
     response = await handler(request)
@@ -511,6 +854,11 @@ def create_activity_app():
     app.router.add_get("/api/draft", handle_get_draft)
     app.router.add_post("/api/draft/pick", handle_pick_draft)
     app.router.add_get("/api/draft/stream", handle_draft_stream)
+    app.router.add_post("/api/queue/join", handle_queue_join)
+    app.router.add_post("/api/queue/leave", handle_queue_leave)
+    app.router.add_post("/api/settings/role", handle_update_role)
+    app.router.add_post("/api/settings", handle_update_settings)
+    app.router.add_post("/api/match/start", handle_start_match)
     if ACTIVITY_DIR.exists():
         app.router.add_static("/static", ACTIVITY_DIR, show_index=False)
     if RANKS_DIR.exists():

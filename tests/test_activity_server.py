@@ -241,3 +241,96 @@ async def test_resolve_avatars_fetches_uncached_members_and_caches(monkeypatch):
     assert fetched_ids == ["2", "3"]
     activity_server._avatar_cache.clear()
 
+
+@pytest.mark.asyncio
+async def test_activity_lobby_endpoints(monkeypatch):
+    activity_server._avatar_cache.clear()
+    voice_ch = SimpleNamespace(id=555, voice_states={10: object()}, members=[])
+    allowed_guild = SimpleNamespace(
+        id=1,
+        voice_channels=[voice_ch],
+        get_member=lambda uid: SimpleNamespace(
+            id=uid,
+            display_name=f"User{uid}",
+            voice=SimpleNamespace(channel=voice_ch) if uid == 10 else None,
+            display_avatar=SimpleNamespace(url=f"https://cdn.discordapp.com/avatars/{uid}/a.png"),
+        ),
+        get_channel=lambda cid: None,
+    )
+    monkeypatch.setenv("DISCORD_GUILD_ID", "1")
+    monkeypatch.setattr(type(activity_server.bot), "guilds", property(lambda self: [allowed_guild]))
+
+    store = {
+        "botLanguage": "en",
+        "matchmakingQueue": [_player(20, 600, name="Player20")],
+        "matchmakingDraft": None,
+        "matchmakingTeamMode": "random",
+        "matchmakingTeamModeForced": None,
+        "matchmakingSeparateChannels": False,
+        "matchmakingSeparateChannelsForced": None,
+        "matchmakingOddPlayersPolicy": "allow_uneven",
+        "matchmakingRoleSource": "history",
+        "matchmakingRoleMode": "off",
+        "discordRolePreferences": {},
+    }
+    monkeypatch.setattr(activity_server, "load_json_data", lambda: store)
+    monkeypatch.setattr(activity_server, "writeToJsonFile", lambda path, data: store.update(data))
+    monkeypatch.setattr(activity_server, "refresh_configured_matchmaking_message", AsyncMock())
+    monkeypatch.setattr(activity_server, "refresh_configured_admin_message", AsyncMock())
+    monkeypatch.setattr(activity_server, "log_event", lambda *a, **k: None)
+    monkeypatch.setattr(activity_server, "primary_summoner_queue_data", lambda data, uid: {"score": 500})
+    monkeypatch.setattr(activity_server, "get_guild_member", AsyncMock(return_value=SimpleNamespace(id=10, display_name="User10", name="User10")))
+    monkeypatch.setattr(activity_server, "active_matchmaking_queue", AsyncMock(side_effect=lambda g, d: d["matchmakingQueue"]))
+    monkeypatch.setattr(activity_server, "start_matchmaking_queue", AsyncMock(return_value=(True, "Draft started!", store)))
+
+    app = activity_server.create_activity_app()
+    async with TestClient(TestServer(app)) as client:
+        tok10 = activity_server.create_session_token("10", "1", display_name="User10")
+        hdr10 = {"Authorization": f"Bearer {tok10}"}
+
+        # Before joining, viewer cannot change settings or start match
+        assert (await client.post("/api/settings", headers=hdr10, json={"teamMode": "captains"})).status == 403
+        assert (await client.post("/api/settings/role", headers=hdr10, json={"role": "mid"})).status == 403
+        assert (await client.post("/api/match/start", headers=hdr10)).status == 403
+
+        # Join queue
+        join_resp = await client.post("/api/queue/join", headers=hdr10, json={})
+        assert join_resp.status == 200
+        join_data = await join_resp.json()
+        assert join_data["ok"] is True
+        assert join_data["state"]["viewer"]["inQueue"] is True
+        assert join_data["state"]["queueCount"] == 2
+        assert join_data["state"]["canStart"] is True
+
+        # Update own preferred role
+        role_resp = await client.post("/api/settings/role", headers=hdr10, json={"role": "mid"})
+        assert role_resp.status == 200
+        role_data = await role_resp.json()
+        assert role_data["state"]["viewer"]["myRole"] == "mid"
+
+        # Update match settings
+        cfg_resp = await client.post(
+            "/api/settings",
+            headers=hdr10,
+            json={"teamMode": "captains", "roleMode": "preferred", "separateChannels": True},
+        )
+        assert cfg_resp.status == 200
+        cfg_data = await cfg_resp.json()
+        assert cfg_data["state"]["settings"]["teamMode"] == "captains"
+        assert cfg_data["state"]["settings"]["roleMode"] == "preferred"
+        assert cfg_data["state"]["settings"]["separateChannels"] is True
+
+        # Start match
+        start_resp = await client.post("/api/match/start", headers=hdr10)
+        assert start_resp.status == 200
+        start_data = await start_resp.json()
+        assert start_data["ok"] is True
+
+        # Leave queue
+        leave_resp = await client.post("/api/queue/leave", headers=hdr10)
+        assert leave_resp.status == 200
+        leave_data = await leave_resp.json()
+        assert leave_data["state"]["viewer"]["inQueue"] is False
+        assert leave_data["state"]["queueCount"] == 1
+
+

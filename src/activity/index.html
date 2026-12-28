@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>The Race — Captain Draft</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=4" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -39,15 +39,75 @@
       </div>
     </main>
 
-    <main id="empty-screen" class="state-screen hidden">
-      <div class="state-card">
-        <h2>No Active Captain Draft</h2>
-        <p id="empty-subtitle">Start a Captains draft from the matchmaking panel in Discord to pick teams live here.</p>
-        <div class="pill-row">
-          <span id="queue-pill" class="meta-pill">Queue: 0/10</span>
-          <span id="mode-pill" class="meta-pill">Mode: —</span>
+    <main id="empty-screen" class="lobby-screen hidden">
+      <section class="lobby-panel lobby-queue-panel">
+        <div class="lobby-header">
+          <div>
+            <h2>Match Lobby</h2>
+            <p class="lobby-subtitle">Join the queue, adjust settings, and start the match when ready.</p>
+          </div>
+          <div class="pill-row">
+            <span id="queue-pill" class="meta-pill">Queue: 0/10</span>
+            <span id="mode-pill" class="meta-pill">Mode: —</span>
+          </div>
         </div>
-      </div>
+
+        <div class="lobby-actions">
+          <button id="btn-join" class="action-btn btn-join" type="button">Join Queue</button>
+          <button id="btn-leave" class="action-btn btn-leave hidden" type="button">Leave Queue</button>
+          <button id="btn-start" class="action-btn btn-start" type="button" disabled>Start Match</button>
+        </div>
+
+        <div id="lobby-hint" class="lobby-hint hidden"></div>
+
+        <div class="column-header">
+          <h3>Participants</h3>
+          <span id="lobby-count" class="pool-count">0 players</span>
+        </div>
+        <div id="lobby-player-list" class="pool-grid"></div>
+        <div id="lobby-empty-players" class="lobby-empty">No players in queue yet. Be the first to join!</div>
+      </section>
+
+      <aside class="lobby-panel lobby-settings-panel">
+        <div class="settings-section">
+          <h3>My Settings</h3>
+          <label class="setting-field">
+            <span>Preferred Role</span>
+            <select id="select-my-role"></select>
+          </label>
+        </div>
+
+        <div class="settings-divider"></div>
+
+        <div class="settings-section">
+          <h3>Match Settings</h3>
+          <label class="setting-field">
+            <span>Team Mode</span>
+            <select id="select-team-mode"></select>
+          </label>
+          <label class="setting-field">
+            <span>Role Matching</span>
+            <select id="select-role-mode"></select>
+          </label>
+          <label class="setting-field">
+            <span>Role Source</span>
+            <select id="select-role-source"></select>
+          </label>
+          <label class="setting-field">
+            <span>Voice Channels</span>
+            <select id="select-voice-mode">
+              <option value="same">Same channel</option>
+              <option value="separate">Separate channels</option>
+            </select>
+          </label>
+          <label class="setting-field">
+            <span>Odd Players</span>
+            <select id="select-odd-policy"></select>
+          </label>
+        </div>
+
+        <p id="settings-lock-note" class="settings-note hidden"></p>
+      </aside>
     </main>
 
     <main id="draft-board" class="draft-board hidden">
@@ -84,6 +144,6 @@
     <div id="toast" class="toast hidden"></div>
   </div>
 
-  <script type="module" src="/static/app.js?v=3"></script>
+  <script type="module" src="/static/app.js?v=4"></script>
 </body>
 </html>
