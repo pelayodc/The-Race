@@ -32,16 +32,17 @@ Maintenance notes:
 
 - New admin actions should call `require_admin_interaction()`, log an audit event, update runtime status when applicable, and refresh persistent messages affected by the change.
 
-## Leaderboard and Daily Image Flow
+## Leaderboard, SoloQ Subscriptions, and Daily Image Flow
 
-- `src/leaderboard.py`: leaderboard embeds, daily image send, runtime status fields, cached leaderboard reconstruction, forced refresh, forced daily image, add/remove summoners.
-- `src/utils/dataUtils.py`: Riot API calls, backoff, rank refresh, match cache refresh, high-elo cache, MVP score inputs, patch note checks.
-- `src/utils/drawUtils.py`: Pillow rendering for leaderboard images, daily rank image, champion chips, LP change badges, MVP badges, and gold graph images.
-- `src/utils/commonUtils.py`: environment values, Riot/Data Dragon version, rank scoring, rank icon paths, and `Summoner` model.
+- `src/leaderboard.py`: leaderboard embeds (hiding secondary accounts by default with Discord display names and renumbering), `LeaderboardView` (Full leaderboard and Subscriptions buttons), `SoloQueueSubscriptionView`, daily image send, runtime status fields, cached leaderboard reconstruction, forced refresh, forced daily image, and add/remove summoners.
+- `src/solo_queue.py`: live Solo/Duo game detection via Riot Spectator v5 API, secondary-account filtering helpers, DM subscription toggles, start/finish notifications, and pending-finish retries.
+- `src/utils/dataUtils.py`: Riot API calls (`riot_get()` / `riot_get_status()`), backoff, rank refresh, match cache refresh, high-elo cache matching by `puuid` or `summonerId`, MVP score inputs, and patch note checks.
+- `src/utils/drawUtils.py`: Pillow rendering for leaderboard images, daily rank image (excluding secondary accounts), champion chips, LP change badges, MVP badges, and gold graph images.
+- `src/utils/commonUtils.py`: environment values, Riot/Data Dragon version, rank scoring (including Master/Grandmaster/Challenger offsets), rank icon paths, and `Summoner` model.
 
 Maintenance notes:
 
-- Do not bypass `riot_get()` for Riot requests that participate in refresh loops.
+- Do not bypass `riot_get()` or `riot_get_status()` for Riot requests that participate in refresh loops.
 - Generated images are outputs. The source of truth is fetched/cached leaderboard data.
 - Image layout changes should be visually checked with generated sample output.
 
@@ -122,11 +123,13 @@ Maintenance notes:
 - `src/bot_commands.py`
 - `src/admin_panel.py`
 - `src/leaderboard.py`
+- `src/solo_queue.py`
 - `src/matchmaking.py`
 - `src/linked_accounts.py`
 - `src/personal_report.py`
 - `src/persistent_messages.py`
 - `src/state.py`
+- `src/storage.py`
 - `src/i18n.py`
 - `src/locales/`
 - `src/utils/auditUtils.py`
@@ -135,3 +138,4 @@ Maintenance notes:
 - `src/utils/drawUtils.py`
 - `src/utils/jsonUtils.py`
 - `src/Imgs/`
+- `tests/`

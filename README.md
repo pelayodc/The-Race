@@ -8,11 +8,13 @@ The Race is a League of Legends Discord bot for running a Solo/Duo leaderboard a
 
 ## Features
 
-- Live Solo/Duo leaderboard with LP, rank, position, and recent-game context.
+- Live Solo/Duo leaderboard with LP, rank, position, recent-game context, and live in-game status indicator (`🎮`).
+- Secondary accounts hidden from the public leaderboard and daily image, with an on-demand Full leaderboard button.
+- SoloQ player subscriptions via DM notifications when tracked players start or finish a ranked game.
 - Daily ranking image generation and posting.
 - MVP and crown tracking based on recent match performance.
 - Patch note checks and manual patch lookup.
-- Discord account linking for personal `/me` reports.
+- Discord account linking for localized personal `/me` reports.
 - Matchmaking queue with random, balanced-rank, and captain modes.
 - Admin panel for configuration, status, logs, database backups, force refreshes, and persistent messages.
 - PostgreSQL persistence with Docker Compose deployment.
@@ -106,8 +108,10 @@ Patch note example:
 
 ## Repository Layout
 
-- `src/`: bot runtime, Discord commands/events, admin panel, leaderboard, matchmaking, linked accounts, personal reports, state, localization, and utilities.
+- `src/`: bot runtime, Discord commands/events, admin panel, leaderboard, SoloQ subscriptions, matchmaking, linked accounts, personal reports, state, PostgreSQL storage, localization, and utilities.
 - `src/Imgs/`: rank icons, champion icons, and generated/downloaded visual assets used by image rendering.
+- `tests/`: pytest unit and PostgreSQL integration test suite.
+- `scripts/`: operational scripts (`publish_wiki.sh`, `export_db_backup.py`).
 - `docs/wiki/`: GitHub Wiki-ready documentation.
 - `Dockerfile` and `docker-compose.yml`: containerized bot and PostgreSQL runtime.
 

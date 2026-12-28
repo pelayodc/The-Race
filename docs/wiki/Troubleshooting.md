@@ -142,3 +142,22 @@ Checks:
 3. Wait for captain draft timeout or remove inactive players.
 4. Run **Test permissions** if separate voice channels are enabled.
 5. Voice-state updates clean empty generated team channels; if not, verify bot permissions.
+
+## SoloQ Subscription or Live Status Issues
+
+**Symptom**: A player does not appear in the **Subscriptions** menu, DMs are not delivered, or `🎮` stays missing.
+
+Likely causes:
+
+- The player has no linked primary Discord account (`discordPrimary: false` accounts are hidden).
+- More than 25 visible primary players exist (Discord select menus are capped at 25 options).
+- The subscriber has direct messages disabled from server members/bots.
+- Riot Spectator v5 returned 429/error or active backoff skipped the poll.
+- A finished game's match payload has not been cached yet (it stays in `soloQueuePendingFinish` until the next refresh finds it).
+
+Checks:
+
+1. Verify the target account is linked and marked as primary in **Admin panel -> Linked accounts**.
+2. Ask the subscriber to enable server DMs and retry subscribing from the leaderboard message.
+3. Check **Status / Logs** for Riot backoff or errors affecting `active game` requests.
+4. Confirm the player is queued in Ranked Solo/Duo (`queueId: 420`); other queues do not trigger `🎮` or DMs.

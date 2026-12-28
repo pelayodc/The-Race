@@ -114,11 +114,18 @@ Admins can:
 
 The link state is mirrored into summoner records and the `discordLinks` map stored in PostgreSQL runtime state.
 
-## SoloQ Subscriptions
+## SoloQ Subscriptions and Secondary Account Visibility
 
 Open Subscriptions below the leaderboard. Available players lists the Top 25 eligible primary accounts. Selecting a player shows their current server display name, summoner, and subscription state; use Subscribe or Cancel subscription to apply the change. Subscribing requires a successful confirmation DM.
 
 My subscriptions also includes previously subscribed players outside the current eligible list, so those subscriptions can still be cancelled. The private menu lasts 120 seconds and does not change the monitoring scope. Selecting a player alone never changes a subscription.
+
+Additional leaderboard visibility behavior (`src/solo_queue.py` and `LeaderboardView` in `src/leaderboard.py`):
+
+- **Public leaderboard & daily image**: Secondary accounts (`discordPrimary: false`) are hidden from the public leaderboard embed and `Daily Rank list.png`; visible entries are renumbered and show linked Discord display names.
+- **Full leaderboard button**: Opens an ephemeral embed including all tracked accounts (primaries and secondaries) with Riot game names and original positions.
+- **Live game indicator**: Primary linked accounts currently in a Solo/Duo game (queue ID `420`) display `🎮` next to their name and as the leading slot in the last-5-games column (shifting recent history).
+- **Start/finish & pending finish retries**: When a tracked player starts a SoloQ game, subscribers receive a DM. When the game ends, if the final match payload is not yet cached, it is queued under `soloQueuePendingFinish` and retried on subsequent refreshes until the result and LP delta can be sent.
 
 ## Data Backup
 
@@ -131,6 +138,15 @@ python3 scripts/export_db_backup.py > data-backup.json
 ```
 
 Legacy `data.json` is only used as an import source when migrating an empty database.
+
+## CI Validation and Coverage Badge
+
+The `CI` workflow (`.github/workflows/ci.yml`) runs on pushes and pull requests to `main`/`master`/`develop` with a PostgreSQL 16 service container. It:
+
+1. Compiles Python modules (`python -m compileall -q src scripts`).
+2. Validates all locale JSON files in `src/locales/`.
+3. Runs `pytest --cov=src --cov-report=term-missing --cov-report=xml`.
+4. Generates `img/coverage.svg` via `genbadge coverage` and commits the updated badge on pushes to `main` or `master` when it changes.
 
 ## Publishing the GitHub Wiki
 
