@@ -1,0 +1,468 @@
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from aiohttp import ClientSession, web
+
+from bot_runtime import CAPTAIN_DRAFT_TIMEOUT_SECONDS, bot
+from discord_helpers import get_guild_member, send_temporary_public_message
+from matchmaking import (
+    apply_draft_pick,
+    captain_draft_teams,
+    effective_matchmaking_role_mode,
+    effective_matchmaking_role_source,
+    effective_matchmaking_team_mode,
+    finish_captain_draft_if_complete,
+    neutral_unlinked_score,
+    player_id,
+    player_role_label,
+    player_score,
+    players_by_id,
+)
+from persistent_messages import (
+    refresh_configured_admin_message,
+    refresh_configured_matchmaking_message,
+)
+from state import ensure_matchmaking_state, guild_is_allowed, load_json_data, matchmaking_channel_id
+from utils.auditUtils import log_event
+from utils.commonUtils import Rank, assetPath, jsonFile
+from utils.jsonUtils import writeToJsonFile
+
+
+ACTIVITY_DIR = Path(__file__).parent / "activity"
+RANKS_DIR = Path(assetPath("Imgs", "Ranks"))
+SESSION_TTL_SECONDS = 4 * 60 * 60
+SSE_KEEPALIVE_SECONDS = 20
+
+_ephemeral_secret = secrets.token_urlsafe(32)
+_sse_subscribers = set()
+_runner = None
+_site = None
+
+
+def activity_enabled():
+    return os.getenv("ACTIVITY_ENABLED", "false").lower() in ("1", "true", "yes")
+
+
+def activity_host():
+    return os.getenv("ACTIVITY_HOST", "0.0.0.0")
+
+
+def activity_port():
+    try:
+        return int(os.getenv("ACTIVITY_PORT", "8080"))
+    except ValueError:
+        return 8080
+
+
+def discord_client_id():
+    return os.getenv("DISCORD_CLIENT_ID", "").strip()
+
+
+def discord_client_secret():
+    return os.getenv("DISCORD_CLIENT_SECRET", "").strip()
+
+
+def session_secret():
+    return (os.getenv("ACTIVITY_SESSION_SECRET") or _ephemeral_secret).encode("utf-8")
+
+
+def _b64encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64decode(text: str) -> bytes:
+    padding = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + padding)
+
+
+def create_session_token(user_id, guild_id, display_name="", avatar_url=None, ttl_seconds=SESSION_TTL_SECONDS):
+    payload = {
+        "uid": str(user_id),
+        "gid": str(guild_id),
+        "name": str(display_name or user_id),
+        "avatar": avatar_url,
+        "exp": int(time.time()) + ttl_seconds,
+    }
+    raw = _b64encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    signature = _b64encode(hmac.new(session_secret(), raw.encode("ascii"), hashlib.sha256).digest())
+    return f"{raw}.{signature}"
+
+
+def verify_session_token(token):
+    if not token or "." not in token:
+        return None
+    parts = token.split(".", 1)
+    if len(parts) != 2:
+        return None
+    raw, signature = parts
+    expected = _b64encode(hmac.new(session_secret(), raw.encode("ascii"), hashlib.sha256).digest())
+    if not hmac.compare_digest(signature, expected):
+        return None
+    try:
+        payload = json.loads(_b64decode(raw).decode("utf-8"))
+    except (ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or int(payload.get("exp", 0)) < int(time.time()):
+        return None
+    if not payload.get("uid") or not payload.get("gid"):
+        return None
+    return payload
+
+
+def _extract_token(request):
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return request.query.get("token", "").strip()
+
+
+def resolve_authorized_guild(guild_id):
+    if not guild_id or not str(guild_id).isdigit():
+        return None
+    guild_int = int(guild_id)
+    for guild in getattr(bot, "guilds", []) or []:
+        if getattr(guild, "id", None) == guild_int and guild_is_allowed(guild):
+            return guild
+    return None
+
+
+def _authenticate_request(request):
+    token = _extract_token(request)
+    session = verify_session_token(token)
+    if not session:
+        return None, None, web.json_response({"error": "unauthorized"}, status=401)
+    guild = resolve_authorized_guild(session["gid"])
+    if not guild:
+        return None, None, web.json_response({"error": "guild_not_authorized"}, status=403)
+    return session, guild, None
+
+
+def _serialize_player(json_data, player, captain_ids, neutral_score):
+    uid = player_id(player)
+    tier = player.get("tier")
+    rank = player.get("rank")
+    lp = player.get("leaguePoints")
+    tier_label = Rank.formatTierRank(tier, rank) if tier else "Unranked"
+    return {
+        "userId": uid,
+        "displayName": player.get("displayName") or player.get("summonerFullName") or uid,
+        "summonerFullName": player.get("summonerFullName") or "Unlinked",
+        "tier": tier,
+        "rank": rank,
+        "tierLabel": tier_label,
+        "leaguePoints": lp,
+        "score": player_score(player, neutral_score),
+        "role": player_role_label(json_data, player),
+        "isCaptain": uid in captain_ids,
+    }
+
+
+def build_draft_payload(json_data, viewer_id=None):
+    ensure_matchmaking_state(json_data)
+    queue = json_data.get("matchmakingQueue", [])
+    draft = json_data.get("matchmakingDraft")
+    base = {
+        "active": bool(draft),
+        "queueCount": len(queue),
+        "teamMode": effective_matchmaking_team_mode(json_data),
+        "roleMode": effective_matchmaking_role_mode(json_data),
+        "roleSource": effective_matchmaking_role_source(json_data),
+        "serverTime": datetime.now(timezone.utc).timestamp(),
+        "draft": None,
+        "viewer": {
+            "userId": str(viewer_id) if viewer_id else None,
+            "isCaptain": False,
+            "isYourTurn": False,
+        },
+    }
+    if not draft:
+        return base
+
+    by_id = players_by_id(queue)
+    neutral_score = neutral_unlinked_score(queue)
+    captain_ids = {str(cid) for cid in draft.get("captainIds", [])}
+    team_one, team_two = captain_draft_teams(json_data)
+    remaining = [
+        by_id[str(uid)]
+        for uid in draft.get("remainingPlayerIds", [])
+        if str(uid) in by_id
+    ]
+
+    last_turn_at = float(draft.get("lastTurnAt") or base["serverTime"])
+    elapsed = max(0.0, base["serverTime"] - last_turn_at)
+    remaining_seconds = max(0, int(round(CAPTAIN_DRAFT_TIMEOUT_SECONDS - elapsed)))
+    turn_captain_id = str(draft["turnCaptainId"]) if draft.get("turnCaptainId") else None
+
+    team_one_data = [_serialize_player(json_data, p, captain_ids, neutral_score) for p in team_one]
+    team_two_data = [_serialize_player(json_data, p, captain_ids, neutral_score) for p in team_two]
+    remaining_data = [_serialize_player(json_data, p, captain_ids, neutral_score) for p in remaining]
+
+    base["draft"] = {
+        "captainIds": [str(cid) for cid in draft.get("captainIds", [])],
+        "turnCaptainId": turn_captain_id,
+        "pickIndex": int(draft.get("pickIndex", 0)),
+        "pickOrder": [str(cid) for cid in draft.get("pickOrder", [])],
+        "timeoutSeconds": CAPTAIN_DRAFT_TIMEOUT_SECONDS,
+        "remainingSeconds": remaining_seconds,
+        "lastTurnAt": last_turn_at,
+        "teamOne": team_one_data,
+        "teamTwo": team_two_data,
+        "teamOneScore": sum(p["score"] for p in team_one_data),
+        "teamTwoScore": sum(p["score"] for p in team_two_data),
+        "remainingPlayers": remaining_data,
+    }
+    if viewer_id:
+        viewer_str = str(viewer_id)
+        base["viewer"] = {
+            "userId": viewer_str,
+            "isCaptain": viewer_str in captain_ids,
+            "isYourTurn": turn_captain_id is not None and viewer_str == turn_captain_id,
+        }
+    return base
+
+
+def _format_sse(event_name, payload):
+    return f"event: {event_name}\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
+
+
+async def broadcast_draft_update(json_data=None):
+    if not _sse_subscribers:
+        return
+    json_data = ensure_matchmaking_state(json_data or load_json_data())
+    stale = []
+    for sub in list(_sse_subscribers):
+        response, viewer_id = sub
+        payload = build_draft_payload(json_data, viewer_id=viewer_id)
+        try:
+            await response.write(_format_sse("draft", payload))
+        except (ConnectionResetError, RuntimeError, OSError):
+            stale.append(sub)
+    for sub in stale:
+        _sse_subscribers.discard(sub)
+
+
+async def handle_index(_request):
+    index_path = ACTIVITY_DIR / "index.html"
+    if not index_path.exists():
+        return web.Response(text="Activity frontend not found.", status=404)
+    return web.FileResponse(index_path)
+
+
+async def handle_config(_request):
+    return web.json_response({
+        "clientId": discord_client_id(),
+        "enabled": bool(discord_client_id() and discord_client_secret()),
+    })
+
+
+async def _exchange_discord_code(code):
+    async with ClientSession() as session:
+        async with session.post(
+            "https://discord.com/api/oauth2/token",
+            data={
+                "client_id": discord_client_id(),
+                "client_secret": discord_client_secret(),
+                "grant_type": "authorization_code",
+                "code": code,
+            },
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            timeout=15,
+        ) as resp:
+            if resp.status != 200:
+                return None, None
+            token_data = await resp.json()
+            access_token = token_data.get("access_token")
+            if not access_token:
+                return None, None
+
+        async with session.get(
+            "https://discord.com/api/users/@me",
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=15,
+        ) as user_resp:
+            if user_resp.status != 200:
+                return None, None
+            user_data = await user_resp.json()
+    return access_token, user_data
+
+
+async def handle_token(request):
+    if not discord_client_id() or not discord_client_secret():
+        return web.json_response({"error": "activity_oauth_not_configured"}, status=503)
+
+    try:
+        body = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        return web.json_response({"error": "invalid_json"}, status=400)
+
+    code = str(body.get("code") or "").strip()
+    guild_id = str(body.get("guild_id") or "").strip()
+    if not code or not guild_id:
+        return web.json_response({"error": "missing_code_or_guild"}, status=400)
+
+    guild = resolve_authorized_guild(guild_id)
+    if not guild:
+        return web.json_response({"error": "guild_not_authorized"}, status=403)
+
+    access_token, user_data = await _exchange_discord_code(code)
+    if not access_token or not user_data:
+        return web.json_response({"error": "oauth_exchange_failed"}, status=401)
+
+    user_id = str(user_data.get("id") or "")
+    member = await get_guild_member(guild, user_id) if user_id.isdigit() else None
+    if not member:
+        return web.json_response({"error": "not_guild_member"}, status=403)
+
+    display_name = getattr(member, "display_name", None) or user_data.get("global_name") or user_data.get("username") or user_id
+    token = create_session_token(user_id, guild_id, display_name=display_name)
+    return web.json_response({
+        "access_token": access_token,
+        "session_token": token,
+        "user": {
+            "id": user_id,
+            "displayName": display_name,
+        },
+        "guildId": str(guild_id),
+    })
+
+
+async def handle_get_draft(request):
+    session, _guild, error_response = _authenticate_request(request)
+    if error_response:
+        return error_response
+    json_data = ensure_matchmaking_state(load_json_data())
+    return web.json_response(build_draft_payload(json_data, viewer_id=session["uid"]))
+
+
+async def handle_pick_draft(request):
+    session, guild, error_response = _authenticate_request(request)
+    if error_response:
+        return error_response
+
+    try:
+        body = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        return web.json_response({"error": "invalid_json"}, status=400)
+
+    picked_user_id = str(body.get("playerId") or "").strip()
+    if not picked_user_id:
+        return web.json_response({"error": "missing_player_id"}, status=400)
+
+    json_data = ensure_matchmaking_state(load_json_data())
+    draft = json_data.get("matchmakingDraft")
+    if not draft:
+        return web.json_response({"error": "no_active_draft"}, status=409)
+    if str(draft.get("turnCaptainId")) != str(session["uid"]):
+        return web.json_response({"error": "not_your_turn"}, status=403)
+
+    success, message = apply_draft_pick(json_data, picked_user_id)
+    if not success:
+        return web.json_response({"error": message}, status=409)
+
+    finished, finish_message, json_data = await finish_captain_draft_if_complete(guild, json_data)
+    writeToJsonFile(jsonFile, json_data)
+    await refresh_configured_matchmaking_message(json_data)
+    await refresh_configured_admin_message(json_data)
+    actor = {"actorId": session["uid"], "actorName": session.get("name", session["uid"])}
+    log_event(
+        "matchmaking_captain_pick",
+        actor=actor,
+        status="success",
+        summary=message,
+        details={"pickedUserId": picked_user_id, "finished": finished, "source": "activity"},
+    )
+    if finished and finish_message:
+        channel_id = matchmaking_channel_id(json_data)
+        channel = guild.get_channel(int(channel_id)) if channel_id else None
+        if channel:
+            await send_temporary_public_message(channel, finish_message)
+
+    await broadcast_draft_update(json_data)
+    return web.json_response({
+        "ok": True,
+        "message": message,
+        "finished": finished,
+        "finishMessage": finish_message,
+        "state": build_draft_payload(json_data, viewer_id=session["uid"]),
+    })
+
+
+async def handle_draft_stream(request):
+    session, _guild, error_response = _authenticate_request(request)
+    if error_response:
+        return error_response
+
+    response = web.StreamResponse(
+        status=200,
+        headers={
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+    await response.prepare(request)
+
+    sub = (response, session["uid"])
+    _sse_subscribers.add(sub)
+    try:
+        initial = build_draft_payload(ensure_matchmaking_state(load_json_data()), viewer_id=session["uid"])
+        await response.write(_format_sse("draft", initial))
+        while True:
+            await asyncio.sleep(SSE_KEEPALIVE_SECONDS)
+            await response.write(b": keepalive\n\n")
+    except (asyncio.CancelledError, ConnectionResetError, RuntimeError, OSError):
+        pass
+    finally:
+        _sse_subscribers.discard(sub)
+    return response
+
+
+def create_activity_app():
+    app = web.Application()
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/api/config", handle_config)
+    app.router.add_post("/api/token", handle_token)
+    app.router.add_get("/api/draft", handle_get_draft)
+    app.router.add_post("/api/draft/pick", handle_pick_draft)
+    app.router.add_get("/api/draft/stream", handle_draft_stream)
+    if ACTIVITY_DIR.exists():
+        app.router.add_static("/static", ACTIVITY_DIR, show_index=False)
+    if RANKS_DIR.exists():
+        app.router.add_static("/assets/ranks", RANKS_DIR, show_index=False)
+    return app
+
+
+async def start_activity_server():
+    global _runner, _site
+    if not activity_enabled() or _runner is not None:
+        return None
+    app = create_activity_app()
+    _runner = web.AppRunner(app)
+    await _runner.setup()
+    _site = web.TCPSite(_runner, activity_host(), activity_port())
+    await _site.start()
+    print(f"Discord Activity server listening on http://{activity_host()}:{activity_port()}")
+    return _runner
+
+
+async def stop_activity_server():
+    global _runner, _site
+    for response, _uid in list(_sse_subscribers):
+        try:
+            await response.write_eof()
+        except Exception:
+            pass
+    _sse_subscribers.clear()
+    if _runner is not None:
+        await _runner.cleanup()
+        _runner = None
+        _site = None

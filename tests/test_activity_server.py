@@ -1,0 +1,181 @@
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+import activity_server
+import matchmaking
+
+
+def _player(uid, score=500, tier="GOLD", rank="I", lp=50, name=None):
+    return {
+        "userId": str(uid),
+        "displayName": name or f"Player{uid}",
+        "summonerFullName": f"P{uid}#EUW",
+        "puuid": f"puuid-{uid}",
+        "tier": tier,
+        "rank": rank,
+        "leaguePoints": lp,
+        "score": score,
+    }
+
+
+def test_session_token_round_trip_tampering_and_expiry():
+    token = activity_server.create_session_token("42", "1", display_name="Alice")
+    payload = activity_server.verify_session_token(token)
+    assert payload is not None
+    assert payload["uid"] == "42"
+    assert payload["gid"] == "1"
+    assert payload["name"] == "Alice"
+
+    assert activity_server.verify_session_token(None) is None
+    assert activity_server.verify_session_token("invalid") is None
+    assert activity_server.verify_session_token(token + "x") is None
+
+    expired = activity_server.create_session_token("42", "1", ttl_seconds=-10)
+    assert activity_server.verify_session_token(expired) is None
+
+
+def test_resolve_authorized_guild_checks_membership_and_allowlist(monkeypatch):
+    allowed_guild = SimpleNamespace(id=1)
+    other_guild = SimpleNamespace(id=2)
+    monkeypatch.setenv("DISCORD_GUILD_ID", "1")
+    monkeypatch.setattr(activity_server.bot, "_connection", SimpleNamespace(_guilds={1: allowed_guild, 2: other_guild}), raising=False)
+    monkeypatch.setattr(type(activity_server.bot), "guilds", property(lambda self: [allowed_guild, other_guild]))
+
+    assert activity_server.resolve_authorized_guild("1") is allowed_guild
+    assert activity_server.resolve_authorized_guild("2") is None
+    assert activity_server.resolve_authorized_guild("999") is None
+    assert activity_server.resolve_authorized_guild("abc") is None
+
+
+def test_build_draft_payload_empty_and_active():
+    empty = activity_server.build_draft_payload({"matchmakingQueue": []})
+    assert empty["active"] is False
+    assert empty["draft"] is None
+
+    players = [
+        _player(1, 2900, tier="MASTER", rank="I", lp=100, name="Cap1"),
+        _player(2, 1550, tier="GOLD", rank="I", lp=50, name="Cap2"),
+        _player(3, 1400, tier="GOLD", rank="II", lp=10, name="Pool1"),
+    ]
+    draft = {
+        "captainIds": ["1", "2"],
+        "teamOne": ["1"],
+        "teamTwo": ["2"],
+        "remainingPlayerIds": ["3"],
+        "turnCaptainId": "1",
+        "pickOrder": ["1"],
+        "pickIndex": 0,
+        "lastTurnAt": 1000.0,
+    }
+    data = {"botLanguage": "en", "matchmakingQueue": players, "matchmakingDraft": draft}
+
+    cap_view = activity_server.build_draft_payload(data, viewer_id="1")
+    assert cap_view["active"] is True
+    assert cap_view["viewer"]["isCaptain"] is True
+    assert cap_view["viewer"]["isYourTurn"] is True
+    assert cap_view["draft"]["teamOne"][0]["tierLabel"] == "MASTER"
+    assert cap_view["draft"]["teamTwo"][0]["tierLabel"] == "GOLD I"
+    assert len(cap_view["draft"]["remainingPlayers"]) == 1
+
+    spectator_view = activity_server.build_draft_payload(data, viewer_id="999")
+    assert spectator_view["viewer"]["isCaptain"] is False
+    assert spectator_view["viewer"]["isYourTurn"] is False
+
+
+@pytest.mark.asyncio
+async def test_activity_http_endpoints_and_sse(monkeypatch):
+    allowed_guild = SimpleNamespace(
+        id=1,
+        get_channel=lambda cid: None,
+    )
+    monkeypatch.setenv("DISCORD_GUILD_ID", "1")
+    monkeypatch.setenv("DISCORD_CLIENT_ID", "client-123")
+    monkeypatch.setenv("DISCORD_CLIENT_SECRET", "secret-456")
+    monkeypatch.setattr(type(activity_server.bot), "guilds", property(lambda self: [allowed_guild]))
+
+    store = {
+        "botLanguage": "en",
+        "matchmakingQueue": [_player(1, 500), _player(2, 520), _player(3, 480)],
+        "matchmakingDraft": {
+            "captainIds": ["1", "2"],
+            "teamOne": ["1"],
+            "teamTwo": ["2"],
+            "remainingPlayerIds": ["3"],
+            "turnCaptainId": "1",
+            "pickOrder": ["1"],
+            "pickIndex": 0,
+            "lastTurnAt": 9999999999.0,
+        },
+    }
+    monkeypatch.setattr(activity_server, "load_json_data", lambda: store)
+    monkeypatch.setattr(activity_server, "writeToJsonFile", lambda path, data: store.update(data))
+    monkeypatch.setattr(activity_server, "refresh_configured_matchmaking_message", AsyncMock())
+    monkeypatch.setattr(activity_server, "refresh_configured_admin_message", AsyncMock())
+    monkeypatch.setattr(activity_server, "log_event", lambda *a, **k: None)
+    monkeypatch.setattr(activity_server, "finish_captain_draft_if_complete", AsyncMock(return_value=(True, "Done", store)))
+    monkeypatch.setattr(activity_server, "_exchange_discord_code", AsyncMock(return_value=("discord-tok", {"id": "1", "username": "Cap1"})))
+    monkeypatch.setattr(activity_server, "get_guild_member", AsyncMock(return_value=SimpleNamespace(id=1, display_name="Cap1")))
+
+    app = activity_server.create_activity_app()
+    async with TestClient(TestServer(app)) as client:
+        # Static index and config
+        resp = await client.get("/")
+        assert resp.status == 200
+        assert "The Race" in await resp.text()
+
+        cfg = await (await client.get("/api/config")).json()
+        assert cfg == {"clientId": "client-123", "enabled": True}
+
+        # Unauthorized draft access
+        assert (await client.get("/api/draft")).status == 401
+        bad_guild_token = activity_server.create_session_token("1", "999")
+        assert (await client.get("/api/draft", headers={"Authorization": f"Bearer {bad_guild_token}"})).status == 403
+
+        # OAuth2 token exchange rejects wrong guild and accepts allowed guild
+        assert (await client.post("/api/token", json={"code": "abc", "guild_id": "999"})).status == 403
+        tok_resp = await client.post("/api/token", json={"code": "abc", "guild_id": "1"})
+        assert tok_resp.status == 200
+        tok_data = await tok_resp.json()
+        cap1_token = tok_data["session_token"]
+
+        # Valid draft fetch
+        draft_resp = await client.get("/api/draft", headers={"Authorization": f"Bearer {cap1_token}"})
+        assert draft_resp.status == 200
+        draft_json = await draft_resp.json()
+        assert draft_json["active"] is True
+        assert draft_json["viewer"]["isYourTurn"] is True
+
+        # Non-turn captain cannot pick
+        cap2_token = activity_server.create_session_token("2", "1", display_name="Cap2")
+        pick_denied = await client.post(
+            "/api/draft/pick",
+            headers={"Authorization": f"Bearer {cap2_token}"},
+            json={"playerId": "3"},
+        )
+        assert pick_denied.status == 403
+
+        # Turn captain picks remaining player
+        pick_ok = await client.post(
+            "/api/draft/pick",
+            headers={"Authorization": f"Bearer {cap1_token}"},
+            json={"playerId": "3"},
+        )
+        assert pick_ok.status == 200
+        pick_data = await pick_ok.json()
+        assert pick_data["ok"] is True
+        assert pick_data["finished"] is True
+
+        # SSE endpoint rejects unauthenticated and emits initial draft event
+        assert (await client.get("/api/draft/stream")).status == 401
+        stream_resp = await client.get(f"/api/draft/stream?token={cap1_token}")
+        assert stream_resp.status == 200
+        assert stream_resp.headers["Content-Type"].startswith("text/event-stream")
+        chunk = await stream_resp.content.readline()
+        data_line = await stream_resp.content.readline()
+        assert chunk.decode("utf-8").startswith("event: draft")
+        assert json.loads(data_line.decode("utf-8").removeprefix("data: "))["active"] is True
+        stream_resp.close()

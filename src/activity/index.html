@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>The Race — Captain Draft</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-badge">⚔️</span>
+        <div>
+          <h1>The Race</h1>
+          <p class="subtitle">Captain Draft</p>
+        </div>
+      </div>
+
+      <div id="turn-banner" class="turn-banner hidden">
+        <span id="turn-text">Waiting for draft…</span>
+        <div class="timer-wrap">
+          <span id="timer-seconds">--s</span>
+          <div class="timer-bar"><div id="timer-fill" class="timer-fill"></div></div>
+        </div>
+      </div>
+
+      <div class="status-group">
+        <span id="connection-dot" class="dot offline" title="Disconnected"></span>
+        <span id="connection-label">Connecting…</span>
+      </div>
+    </header>
+
+    <main id="auth-screen" class="state-screen">
+      <div class="state-card">
+        <div class="spinner"></div>
+        <h2 id="auth-title">Connecting to Discord Activity…</h2>
+        <p id="auth-message">Verifying your server membership and draft session.</p>
+      </div>
+    </main>
+
+    <main id="empty-screen" class="state-screen hidden">
+      <div class="state-card">
+        <h2>No Active Captain Draft</h2>
+        <p id="empty-subtitle">Start a Captains draft from the matchmaking panel in Discord to pick teams live here.</p>
+        <div class="pill-row">
+          <span id="queue-pill" class="meta-pill">Queue: 0/10</span>
+          <span id="mode-pill" class="meta-pill">Mode: —</span>
+        </div>
+      </div>
+    </main>
+
+    <main id="draft-board" class="draft-board hidden">
+      <section class="team-column team-blue">
+        <div class="column-header">
+          <h2>Blue Team</h2>
+          <span id="blue-score" class="team-score">0 pts</span>
+        </div>
+        <div id="team-one-list" class="player-list"></div>
+      </section>
+
+      <section class="pool-column">
+        <div class="column-header">
+          <h2>Available Players</h2>
+          <span id="pool-count" class="pool-count">0 left</span>
+        </div>
+        <div id="pool-list" class="pool-grid"></div>
+      </section>
+
+      <section class="team-column team-red">
+        <div class="column-header">
+          <h2>Red Team</h2>
+          <span id="red-score" class="team-score">0 pts</span>
+        </div>
+        <div id="team-two-list" class="player-list"></div>
+      </section>
+    </main>
+
+    <footer id="pick-order-bar" class="pick-order-bar hidden">
+      <span class="order-label">Pick Order</span>
+      <div id="pick-order-strip" class="order-strip"></div>
+    </footer>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
