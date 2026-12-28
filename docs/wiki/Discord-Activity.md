@@ -15,6 +15,7 @@ The Activity is restricted **only to servers where the bot is installed** (and a
 
 ```env
 ACTIVITY_ENABLED=true
+ACTIVITY_DOMAIN=your-subdomain.duckdns.org
 ACTIVITY_HOST=0.0.0.0
 ACTIVITY_PORT=8080
 DISCORD_CLIENT_ID=your-discord-application-id
@@ -24,14 +25,27 @@ ACTIVITY_SESSION_SECRET=optional-random-string
 
 If `ACTIVITY_SESSION_SECRET` is omitted, a random secret is generated on each bot startup.
 
+## Running with Bundled Caddy (Automatic HTTPS)
+
+The repository includes a `Caddyfile` and an optional `caddy:2-alpine` service in `docker-compose.yml` under the `activity` profile. You do not need to install Caddy on the host OS:
+
+1. Point a domain (e.g. a free [DuckDNS](https://www.duckdns.org/) subdomain) at your VM's public IP and set `ACTIVITY_DOMAIN` in `.env`.
+2. Open TCP ports `80` and `443` in your firewall (no need to expose `8080`).
+3. Start the stack with the `activity` profile:
+
+   ```bash
+   docker compose --profile activity up -d --build
+   ```
+
+Caddy reaches the bot internally at `bot:8080`, obtains a Let's Encrypt certificate automatically, and persists it in the `caddy-data` / `caddy-config` Docker volumes.
+
 ## Discord Developer Portal Setup
 
 1. Open your bot application in the **Discord Developer Portal**.
 2. Go to **Activities → Settings** and enable **Activities**.
 3. Under **OAuth2**, copy the **Client ID** and **Client Secret** into `.env`.
-4. Expose `ACTIVITY_PORT` (`8080`) over **HTTPS** using a reverse proxy (Caddy/Nginx) or **Cloudflare Tunnel**.
-5. Under **Activities → URL Mappings**, map `/` to your public HTTPS domain (without `https://`).
-6. Launch the Activity in any voice channel of your server when a Captains draft is active.
+4. Under **Activities → URL Mappings**, map `/` to your `ACTIVITY_DOMAIN` (without `https://`).
+5. Launch the Activity in any voice channel of your server when a Captains draft is active.
 
 ## Endpoints
 
