@@ -273,11 +273,12 @@ async function bootstrapDiscordActivity() {
 
   let DiscordSDK;
   try {
-    ({ DiscordSDK } = await import("https://unpkg.com/@discord/embedded-app-sdk@1.9.0/output/index.mjs"));
-  } catch (_err) {
+    ({ DiscordSDK } = await import("/static/vendor/discord-sdk.mjs"));
+  } catch (err) {
+    console.error("Failed to load local Discord SDK:", err);
     showAuthError(
       "Discord SDK Unavailable",
-      "Open this draft board from inside a Discord server Activity with internet access."
+      `Could not load the Discord SDK (${err?.message || "unknown error"}).`
     );
     return;
   }

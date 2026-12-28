@@ -127,6 +127,10 @@ async def test_activity_http_endpoints_and_sse(monkeypatch):
         assert resp.status == 200
         assert "The Race" in await resp.text()
 
+        sdk_resp = await client.get("/static/vendor/discord-sdk.mjs")
+        assert sdk_resp.status == 200
+        assert "javascript" in sdk_resp.headers.get("Content-Type", "")
+
         cfg = await (await client.get("/api/config")).json()
         assert cfg == {"clientId": "client-123", "enabled": True}
 
