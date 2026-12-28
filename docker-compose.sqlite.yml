@@ -1,0 +1,14 @@
+services:
+  bot:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-sqlite:////app/data/therace.db}
+      AUTO_MIGRATE_JSON: ${AUTO_MIGRATE_JSON:-true}
+      DATA_JSON: ${DATA_JSON:-/app/data.json}
+    volumes:
+      - ./data:/app/data
+      # To import a legacy JSON backup on first startup, mount it explicitly:
+      # - ./data.json:/app/data.json:ro

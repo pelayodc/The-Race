@@ -1,5 +1,7 @@
+import contextlib
 import json
 import os
+import threading
 from copy import deepcopy
 from datetime import datetime, timezone
 
@@ -12,6 +14,7 @@ STATE_TABLES = {
 }
 _MISSING = object()
 _STATE_WRITE_LOCK = 1_953_650_546
+_sqlite_write_lock = threading.RLock()
 
 
 class StateConflictError(RuntimeError):
@@ -54,10 +57,41 @@ def merge_state_value(original, proposed, current):
     raise StateConflictError("The same state entry changed concurrently. Reload state before retrying.")
 
 
+def _is_sqlite(url=None):
+    target_url = url if url is not None else database_url()
+    return bool(target_url and target_url.lower().startswith("sqlite"))
+
+
+def _write_guard(url=None):
+    return _sqlite_write_lock if _is_sqlite(url) else contextlib.nullcontext()
+
+
 def _lock_state_writes(connection):
+    if _is_sqlite(str(connection.engine.url)):
+        return
     from sqlalchemy import func, select
 
     connection.execute(select(func.pg_advisory_xact_lock(_STATE_WRITE_LOCK)))
+
+
+def _dialect_insert(connection):
+    if _is_sqlite(str(connection.engine.url)):
+        from sqlalchemy.dialects.sqlite import insert
+        return insert
+    from sqlalchemy.dialects.postgresql import insert
+    return insert
+
+
+def _ensure_sqlite_directory(url):
+    from sqlalchemy.engine import make_url
+
+    parsed = make_url(url)
+    db_path = parsed.database
+    if db_path and db_path != ":memory:":
+        parent = os.path.dirname(os.path.abspath(db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
 
 _engine = None
 _engine_url = None
@@ -81,10 +115,13 @@ def auto_migrate_json():
 def _sqlalchemy():
     try:
         import sqlalchemy as sa
-        from sqlalchemy.dialects.postgresql import JSONB
+        if _is_sqlite():
+            json_type = sa.JSON
+        else:
+            from sqlalchemy.dialects.postgresql import JSONB as json_type
     except ImportError as error:
         raise RuntimeError("DATABASE_URL is configured but SQLAlchemy/psycopg dependencies are not installed.") from error
-    return sa, JSONB
+    return sa, json_type
 
 
 def _ensure_engine():
@@ -93,49 +130,66 @@ def _ensure_engine():
     if _engine is not None:
         return _engine, _metadata, _tables
 
-    sa, JSONB = _sqlalchemy()
-    _engine = sa.create_engine(
-        current_url, pool_pre_ping=True, pool_timeout=10,
-        connect_args={"connect_timeout": 10, "options": "-c statement_timeout=30000 -c lock_timeout=5000"},
-    )
+    sa, json_type = _sqlalchemy()
+    sqlite_mode = _is_sqlite(current_url)
+    if sqlite_mode:
+        _ensure_sqlite_directory(current_url)
+        _engine = sa.create_engine(
+            current_url,
+            connect_args={"timeout": 10, "check_same_thread": False},
+        )
+
+        @sa.event.listens_for(_engine, "connect")
+        def _set_sqlite_pragma(dbapi_connection, _connection_record):
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=10000")
+            cursor.close()
+    else:
+        _engine = sa.create_engine(
+            current_url, pool_pre_ping=True, pool_timeout=10,
+            connect_args={"connect_timeout": 10, "options": "-c statement_timeout=30000 -c lock_timeout=5000"},
+        )
+
+    id_type = sa.Integer if sqlite_mode else sa.BigInteger
     _engine_url = current_url
     _metadata = sa.MetaData()
     _tables = {
         "solo_challenges": sa.Table(
             "solo_challenges", _metadata,
             sa.Column("guild_id", sa.Text, primary_key=True),
-            sa.Column("data", JSONB, nullable=False),
+            sa.Column("data", json_type, nullable=False),
         ),
         "summoners": sa.Table(
             "summoners", _metadata,
             sa.Column("full_name", sa.Text, primary_key=True),
-            sa.Column("data", JSONB, nullable=False),
+            sa.Column("data", json_type, nullable=False),
         ),
         "match_data": sa.Table(
             "match_data", _metadata,
             sa.Column("match_id", sa.Text, primary_key=True),
-            sa.Column("data", JSONB, nullable=False),
+            sa.Column("data", json_type, nullable=False),
         ),
         "match_timeline_data": sa.Table(
             "match_timeline_data", _metadata,
             sa.Column("match_id", sa.Text, primary_key=True),
-            sa.Column("data", JSONB, nullable=False),
+            sa.Column("data", json_type, nullable=False),
         ),
         "runtime_state": sa.Table(
             "runtime_state", _metadata,
             sa.Column("key", sa.Text, primary_key=True),
-            sa.Column("value", JSONB, nullable=False),
+            sa.Column("value", json_type, nullable=False),
         ),
         "audit_events": sa.Table(
             "audit_events", _metadata,
-            sa.Column("id", sa.BigInteger, primary_key=True, autoincrement=True),
+            sa.Column("id", id_type, primary_key=True, autoincrement=True),
             sa.Column("timestamp", sa.DateTime(timezone=True), nullable=False),
             sa.Column("event", sa.Text, nullable=False),
             sa.Column("actor_id", sa.Text, nullable=False),
             sa.Column("actor_name", sa.Text, nullable=False),
             sa.Column("status", sa.Text, nullable=False),
             sa.Column("summary", sa.Text, nullable=False),
-            sa.Column("details", JSONB, nullable=False),
+            sa.Column("details", json_type, nullable=False),
         ),
     }
     return _engine, _metadata, _tables
@@ -175,7 +229,7 @@ def migrate_json_if_needed(json_file_path=None):
         return False
 
     engine, _, tables = _ensure_engine()
-    with engine.begin() as connection:
+    with _write_guard(), engine.begin() as connection:
         _lock_state_writes(connection)
         if _database_has_state(connection, tables):
             _insert_audit_event(connection, tables, "storage_json_migration_skipped", "info", "JSON migration skipped because database already contains state.", {})
@@ -201,7 +255,8 @@ def load_state(json_file_path=None):
     initialize_storage(json_file_path)
     engine, metadata, tables = _ensure_engine()
     state = {}
-    with engine.connect().execution_options(isolation_level="REPEATABLE READ") as connection:
+    conn_context = engine.connect() if _is_sqlite() else engine.connect().execution_options(isolation_level="REPEATABLE READ")
+    with conn_context as connection:
         state["summoners"] = {
             row.full_name: row.data
             for row in connection.execute(tables["summoners"].select())
@@ -221,14 +276,19 @@ def load_state(json_file_path=None):
 
 def update_runtime_value(key, default, change):
     """Mutate one runtime value without replacing unrelated state snapshots."""
-    from sqlalchemy.dialects.postgresql import insert
     initialize_storage()
     engine, _, tables = _ensure_engine()
     table = tables["runtime_state"]
-    with engine.begin() as connection:
+    with _write_guard(), engine.begin() as connection:
         _lock_state_writes(connection)
+        insert = _dialect_insert(connection)
         connection.execute(insert(table).values(key=key, value=default).on_conflict_do_nothing())
-        value = connection.execute(table.select().where(table.c.key == key).with_for_update()).one().value
+        select_stmt = table.select().where(table.c.key == key)
+        if not _is_sqlite(str(connection.engine.url)):
+            select_stmt = select_stmt.with_for_update()
+        value = connection.execute(select_stmt).one().value
+        if isinstance(value, (dict, list)):
+            value = deepcopy(value)
         result = change(value)
         connection.execute(table.update().where(table.c.key == key).values(value=value))
     return result
@@ -240,13 +300,13 @@ def save_state(state):
     if isinstance(state, StateSnapshot):
         _save_state_changes(engine, tables, state)
         return
-    with engine.begin() as connection:
+    with _write_guard(), engine.begin() as connection:
         _lock_state_writes(connection)
         _replace_state(connection, tables, state or {})
 
 
 def _replace_state(connection, tables, state):
-    from sqlalchemy.dialects.postgresql import insert
+    insert = _dialect_insert(connection)
 
     for section, table_name in STATE_TABLES.items():
         if section == "soloChallenges":
@@ -270,10 +330,9 @@ def _replace_state(connection, tables, state):
 
 
 def _save_state_changes(engine, tables, state):
-    from sqlalchemy.dialects.postgresql import insert
-
-    with engine.begin() as connection:
+    with _write_guard(), engine.begin() as connection:
         _lock_state_writes(connection)
+        insert = _dialect_insert(connection)
         sections = [
             (tables[table_name], state.original.get(key) or {}, state.get(key) or {})
             for key, table_name in STATE_TABLES.items()
