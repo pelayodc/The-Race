@@ -273,7 +273,7 @@ async function bootstrapDiscordActivity() {
 
   let DiscordSDK;
   try {
-    ({ DiscordSDK } = await import("/static/vendor/discord-sdk.mjs"));
+    ({ DiscordSDK } = await import("./vendor/discord-sdk.mjs?v=2"));
   } catch (err) {
     console.error("Failed to load local Discord SDK:", err);
     showAuthError(

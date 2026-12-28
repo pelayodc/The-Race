@@ -426,8 +426,17 @@ async def handle_draft_stream(request):
     return response
 
 
+@web.middleware
+async def no_cache_middleware(request, handler):
+    response = await handler(request)
+    path = request.path
+    if path == "/" or (path.startswith("/static/") and path.endswith((".html", ".js", ".mjs", ".css"))):
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+    return response
+
+
 def create_activity_app():
-    app = web.Application()
+    app = web.Application(middlewares=[no_cache_middleware])
     app.router.add_get("/", handle_index)
     app.router.add_get("/api/config", handle_config)
     app.router.add_post("/api/token", handle_token)
