@@ -145,7 +145,19 @@ def _authenticate_request(request):
     return session, guild, None
 
 
-def _serialize_player(json_data, player, captain_ids, neutral_score):
+def _member_avatar_url(guild, user_id):
+    if not guild or not str(user_id).isdigit():
+        return None
+    get_member = getattr(guild, "get_member", None)
+    member = get_member(int(user_id)) if callable(get_member) else None
+    if not member:
+        return None
+    avatar = getattr(member, "display_avatar", None) or getattr(member, "avatar", None)
+    url = getattr(avatar, "url", None) if avatar else None
+    return str(url) if url else None
+
+
+def _serialize_player(json_data, player, captain_ids, neutral_score, guild=None):
     uid = player_id(player)
     tier = player.get("tier")
     rank = player.get("rank")
@@ -155,6 +167,7 @@ def _serialize_player(json_data, player, captain_ids, neutral_score):
         "userId": uid,
         "displayName": player.get("displayName") or player.get("summonerFullName") or uid,
         "summonerFullName": player.get("summonerFullName") or "Unlinked",
+        "avatarUrl": _member_avatar_url(guild, uid),
         "tier": tier,
         "rank": rank,
         "tierLabel": tier_label,
@@ -165,7 +178,7 @@ def _serialize_player(json_data, player, captain_ids, neutral_score):
     }
 
 
-def build_draft_payload(json_data, viewer_id=None):
+def build_draft_payload(json_data, viewer_id=None, guild=None):
     ensure_matchmaking_state(json_data)
     queue = json_data.get("matchmakingQueue", [])
     draft = json_data.get("matchmakingDraft")
@@ -201,9 +214,9 @@ def build_draft_payload(json_data, viewer_id=None):
     remaining_seconds = max(0, int(round(CAPTAIN_DRAFT_TIMEOUT_SECONDS - elapsed)))
     turn_captain_id = str(draft["turnCaptainId"]) if draft.get("turnCaptainId") else None
 
-    team_one_data = [_serialize_player(json_data, p, captain_ids, neutral_score) for p in team_one]
-    team_two_data = [_serialize_player(json_data, p, captain_ids, neutral_score) for p in team_two]
-    remaining_data = [_serialize_player(json_data, p, captain_ids, neutral_score) for p in remaining]
+    team_one_data = [_serialize_player(json_data, p, captain_ids, neutral_score, guild=guild) for p in team_one]
+    team_two_data = [_serialize_player(json_data, p, captain_ids, neutral_score, guild=guild) for p in team_two]
+    remaining_data = [_serialize_player(json_data, p, captain_ids, neutral_score, guild=guild) for p in remaining]
 
     base["draft"] = {
         "captainIds": [str(cid) for cid in draft.get("captainIds", [])],
@@ -239,8 +252,9 @@ async def broadcast_draft_update(json_data=None):
     json_data = ensure_matchmaking_state(json_data or load_json_data())
     stale = []
     for sub in list(_sse_subscribers):
-        response, viewer_id = sub
-        payload = build_draft_payload(json_data, viewer_id=viewer_id)
+        response, viewer_id, guild_id = sub
+        guild = resolve_authorized_guild(guild_id)
+        payload = build_draft_payload(json_data, viewer_id=viewer_id, guild=guild)
         try:
             await response.write(_format_sse("draft", payload))
         except (ConnectionResetError, RuntimeError, OSError):
@@ -335,11 +349,11 @@ async def handle_token(request):
 
 
 async def handle_get_draft(request):
-    session, _guild, error_response = _authenticate_request(request)
+    session, guild, error_response = _authenticate_request(request)
     if error_response:
         return error_response
     json_data = ensure_matchmaking_state(load_json_data())
-    return web.json_response(build_draft_payload(json_data, viewer_id=session["uid"]))
+    return web.json_response(build_draft_payload(json_data, viewer_id=session["uid"], guild=guild))
 
 
 async def handle_pick_draft(request):
@@ -391,12 +405,12 @@ async def handle_pick_draft(request):
         "message": message,
         "finished": finished,
         "finishMessage": finish_message,
-        "state": build_draft_payload(json_data, viewer_id=session["uid"]),
+        "state": build_draft_payload(json_data, viewer_id=session["uid"], guild=guild),
     })
 
 
 async def handle_draft_stream(request):
-    session, _guild, error_response = _authenticate_request(request)
+    session, guild, error_response = _authenticate_request(request)
     if error_response:
         return error_response
 
@@ -411,10 +425,10 @@ async def handle_draft_stream(request):
     )
     await response.prepare(request)
 
-    sub = (response, session["uid"])
+    sub = (response, session["uid"], session["gid"])
     _sse_subscribers.add(sub)
     try:
-        initial = build_draft_payload(ensure_matchmaking_state(load_json_data()), viewer_id=session["uid"])
+        initial = build_draft_payload(ensure_matchmaking_state(load_json_data()), viewer_id=session["uid"], guild=guild)
         await response.write(_format_sse("draft", initial))
         while True:
             await asyncio.sleep(SSE_KEEPALIVE_SECONDS)
@@ -465,7 +479,7 @@ async def start_activity_server():
 
 async def stop_activity_server():
     global _runner, _site
-    for response, _uid in list(_sse_subscribers):
+    for response, _uid, _gid in list(_sse_subscribers):
         try:
             await response.write_eof()
         except Exception:

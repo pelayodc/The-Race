@@ -745,6 +745,8 @@ async def start_matchmaking_queue(guild, json_data, starter_user_id=None):
         if is_draft_complete(json_data):
             return await finish_captain_draft_if_complete(guild, json_data)
         writeToJsonFile(jsonFile, json_data)
+        from activity_server import broadcast_draft_update
+        await broadcast_draft_update(json_data)
         captains = ", ".join(f"<@{captain_id}>" for captain_id in json_data["matchmakingDraft"]["captainIds"])
         return True, t(json_data, "matchmaking.draft_started", captains=captains), json_data
 

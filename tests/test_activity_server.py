@@ -73,11 +73,19 @@ def test_build_draft_payload_empty_and_active():
     }
     data = {"botLanguage": "en", "matchmakingQueue": players, "matchmakingDraft": draft}
 
-    cap_view = activity_server.build_draft_payload(data, viewer_id="1")
+    fake_guild = SimpleNamespace(
+        id=1,
+        get_member=lambda uid: SimpleNamespace(
+            display_avatar=SimpleNamespace(url=f"https://cdn.discordapp.com/avatars/{uid}/abc.png")
+        ),
+    )
+    cap_view = activity_server.build_draft_payload(data, viewer_id="1", guild=fake_guild)
     assert cap_view["active"] is True
     assert cap_view["viewer"]["isCaptain"] is True
     assert cap_view["viewer"]["isYourTurn"] is True
     assert cap_view["draft"]["teamOne"][0]["tierLabel"] == "MASTER"
+    assert cap_view["draft"]["teamOne"][0]["score"] == 2900
+    assert cap_view["draft"]["teamOne"][0]["avatarUrl"] == "https://cdn.discordapp.com/avatars/1/abc.png"
     assert cap_view["draft"]["teamTwo"][0]["tierLabel"] == "GOLD I"
     assert len(cap_view["draft"]["remainingPlayers"]) == 1
 

@@ -96,19 +96,43 @@ function buildPlayerCard(player, { showPick = false, canPick = false } = {}) {
   const top = document.createElement("div");
   top.className = "card-top";
 
+  const avatarWrap = document.createElement("div");
+  avatarWrap.className = "avatar-wrap";
+
   const iconFile = player.tier ? RANK_ICON_NAMES[player.tier] : null;
-  if (iconFile) {
+  if (player.avatarUrl) {
+    const avatarImg = document.createElement("img");
+    avatarImg.className = "discord-avatar";
+    avatarImg.src = player.avatarUrl;
+    avatarImg.alt = player.displayName;
+    avatarImg.onerror = () => {
+      avatarImg.remove();
+      const fallback = document.createElement("div");
+      fallback.className = "rank-fallback";
+      fallback.textContent = (player.displayName || "?").charAt(0).toUpperCase();
+      avatarWrap.prepend(fallback);
+    };
+    avatarWrap.appendChild(avatarImg);
+    if (iconFile) {
+      const rankBadge = document.createElement("img");
+      rankBadge.className = "rank-badge-mini";
+      rankBadge.src = `/assets/ranks/${iconFile}`;
+      rankBadge.alt = player.tier;
+      avatarWrap.appendChild(rankBadge);
+    }
+  } else if (iconFile) {
     const img = document.createElement("img");
     img.className = "rank-icon";
     img.src = `/assets/ranks/${iconFile}`;
     img.alt = player.tier;
-    top.appendChild(img);
+    avatarWrap.appendChild(img);
   } else {
     const fallback = document.createElement("div");
     fallback.className = "rank-fallback";
-    fallback.textContent = "?";
-    top.appendChild(fallback);
+    fallback.textContent = (player.displayName || "?").charAt(0).toUpperCase();
+    avatarWrap.appendChild(fallback);
   }
+  top.appendChild(avatarWrap);
 
   const meta = document.createElement("div");
   meta.className = "player-meta";
@@ -124,6 +148,12 @@ function buildPlayerCard(player, { showPick = false, canPick = false } = {}) {
   meta.appendChild(summoner);
 
   top.appendChild(meta);
+
+  const scorePill = document.createElement("span");
+  scorePill.className = "score-pill";
+  scorePill.textContent = `${player.score ?? 0} pts`;
+  top.appendChild(scorePill);
+
   card.appendChild(top);
 
   const bottom = document.createElement("div");
