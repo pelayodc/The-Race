@@ -8,6 +8,7 @@ import secrets
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from aiohttp import ClientSession, web
 
@@ -26,7 +27,8 @@ from discord_helpers import (
     send_temporary_public_message,
 )
 from i18n import t
-from linked_accounts import primary_summoner_queue_data
+from leaderboard import cached_leaderboard_summoners, is_secondary_summoner
+from linked_accounts import primary_summoner_queue_data, rebuild_discord_links_from_summoners
 from matchmaking import (
     _match_start_lock,
     active_matchmaking_queue,
@@ -55,9 +57,11 @@ from persistent_messages import (
     refresh_configured_admin_message,
     refresh_configured_matchmaking_message,
 )
+from solo_queue import is_summoner_in_solo_queue
 from state import (
     effective_matchmaking_separate_channels,
     effective_odd_players_policy,
+    ensure_admin_state,
     ensure_matchmaking_state,
     guild_is_allowed,
     load_json_data,
@@ -968,6 +972,113 @@ async def handle_add_voice_channel(request):
     return web.json_response({"ok": True, "message": message, "state": state_payload})
 
 
+async def _resolve_member_avatar_and_name(guild, user_id, fallback_name=None):
+    if not user_id or not str(user_id).isdigit():
+        return None, fallback_name
+    uid_str = str(user_id)
+    now = time.time()
+    if not guild:
+        return None, fallback_name
+    get_member = getattr(guild, "get_member", None)
+    member = get_member(int(uid_str)) if callable(get_member) else None
+    if member:
+        url = _member_avatar_from_obj(member)
+        _avatar_cache[(guild.id, uid_str)] = (url, now + AVATAR_CACHE_TTL_SECONDS)
+        name = getattr(member, "display_name", None) or fallback_name
+        return url, name
+
+    cached = _avatar_cache.get((guild.id, uid_str))
+    if cached and cached[1] > now:
+        return cached[0], fallback_name
+
+    fetched = await get_guild_member(guild, uid_str)
+    url = _member_avatar_from_obj(fetched)
+    ttl = AVATAR_CACHE_TTL_SECONDS if url else 60
+    _avatar_cache[(guild.id, uid_str)] = (url, now + ttl)
+    name = getattr(fetched, "display_name", None) if fetched else fallback_name
+    return url, name or fallback_name
+
+
+def _serialize_last_five(summoner):
+    results = []
+    for game in range(1, 6):
+        remake = getattr(summoner, f"game{game}Remake", False)
+        win = getattr(summoner, f"game{game}Win", None)
+        if remake:
+            results.append("remake")
+        elif win is True:
+            results.append("win")
+        elif win is False:
+            results.append("loss")
+        else:
+            results.append("empty")
+    return results
+
+
+async def build_leaderboard_payload_async(json_data, guild=None, include_secondaries=False):
+    ensure_admin_state(json_data)
+    rebuild_discord_links_from_summoners(json_data)
+    summoners = cached_leaderboard_summoners(json_data)
+    summoners_map = json_data.get("summoners") or {}
+
+    entries = []
+    visible_position = 0
+    for summoner in summoners:
+        secondary = is_secondary_summoner(json_data, summoner)
+        if not include_secondaries and secondary:
+            continue
+        visible_position += 1
+        summoner_data = summoners_map.get(summoner.fullName, {})
+        discord_uid = summoner_data.get("discordUserId")
+        fallback_name = summoner_data.get("discordDisplayName") or summoner.name
+        avatar_url, display_name = await _resolve_member_avatar_and_name(
+            guild,
+            discord_uid,
+            fallback_name=fallback_name if not include_secondaries else summoner.name,
+        )
+        safe_game_name = quote(summoner.name, safe="")
+        safe_tag = quote(summoner.tagline, safe="")
+        entries.append({
+            "position": visible_position if not include_secondaries else summoner.leaderboardPosition,
+            "fullName": summoner.fullName,
+            "name": summoner.name,
+            "tagline": summoner.tagline,
+            "displayName": display_name or summoner.name,
+            "discordUserId": str(discord_uid) if discord_uid else None,
+            "avatarUrl": avatar_url,
+            "tier": summoner.tier,
+            "rank": summoner.rank,
+            "tierLabel": Rank.formatTierRank(summoner.tier, summoner.rank),
+            "leaguePoints": summoner.leaguePoints,
+            "score": summoner.score,
+            "isSecondary": secondary,
+            "inSoloQueue": is_summoner_in_solo_queue(json_data, summoner),
+            "last5": _serialize_last_five(summoner),
+            "dpmUrl": f"https://dpm.lol/{safe_game_name}-{safe_tag}",
+        })
+
+    return {
+        "includeSecondaries": bool(include_secondaries),
+        "totalCount": len(entries),
+        "updatedAt": json_data.get("leaderboardLastUpdateAt") or json_data.get("lastUpdated"),
+        "entries": entries,
+    }
+
+
+async def handle_get_leaderboard(request):
+    _session, guild, error_response = _authenticate_request(request)
+    if error_response:
+        return error_response
+    include_secondaries = request.query.get("includeSecondaries", "false").lower() in ("1", "true", "yes")
+    json_data = ensure_admin_state(load_json_data())
+    payload = await build_leaderboard_payload_async(
+        json_data,
+        guild=guild,
+        include_secondaries=include_secondaries,
+    )
+    return web.json_response(payload)
+
+
 @web.middleware
 async def no_cache_middleware(request, handler):
     response = await handler(request)
@@ -982,6 +1093,7 @@ def create_activity_app():
     app.router.add_get("/", handle_index)
     app.router.add_get("/api/config", handle_config)
     app.router.add_post("/api/token", handle_token)
+    app.router.add_get("/api/leaderboard", handle_get_leaderboard)
     app.router.add_get("/api/draft", handle_get_draft)
     app.router.add_post("/api/draft/pick", handle_pick_draft)
     app.router.add_get("/api/draft/stream", handle_draft_stream)

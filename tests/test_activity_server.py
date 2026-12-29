@@ -416,4 +416,100 @@ async def test_admin_add_voice_and_last_match_payload(monkeypatch):
         assert ok_data["state"]["queueCount"] == 2
 
 
+@pytest.mark.asyncio
+async def test_activity_leaderboard_endpoint(monkeypatch):
+    activity_server._avatar_cache.clear()
+    members_by_id = {
+        10: SimpleNamespace(
+            id=10,
+            display_name="Alpha",
+            display_avatar=SimpleNamespace(url="https://cdn.discordapp.com/avatars/10/a.png"),
+        ),
+        20: SimpleNamespace(
+            id=20,
+            display_name="Beta",
+            display_avatar=SimpleNamespace(url="https://cdn.discordapp.com/avatars/20/b.png"),
+        ),
+    }
+    allowed_guild = SimpleNamespace(
+        id=1,
+        get_member=lambda uid: members_by_id.get(int(uid)),
+    )
+    monkeypatch.setenv("DISCORD_GUILD_ID", "1")
+    monkeypatch.setattr(type(activity_server.bot), "guilds", property(lambda self: [allowed_guild]))
+
+    store = {
+        "botLanguage": "en",
+        "summoners": {
+            "AlphaMain#EUW": {
+                "puuid": "p-1",
+                "tier": "DIAMOND",
+                "rank": "II",
+                "leaguePoints": 45,
+                "score": 2145,
+                "leaderboardPosition": 1,
+                "discordUserId": 10,
+                "discordPrimary": True,
+                "recentMatchIds": ["m1", "m2"],
+            },
+            "AlphaSmurf#EUW": {
+                "puuid": "p-2",
+                "tier": "EMERALD",
+                "rank": "I",
+                "leaguePoints": 20,
+                "score": 1920,
+                "leaderboardPosition": 2,
+                "discordUserId": 10,
+                "discordPrimary": False,
+                "recentMatchIds": [],
+            },
+            "BetaMain#EUW": {
+                "puuid": "p-3",
+                "tier": "GOLD",
+                "rank": "I",
+                "leaguePoints": 80,
+                "score": 1580,
+                "leaderboardPosition": 3,
+                "discordUserId": 20,
+                "discordPrimary": True,
+                "recentMatchIds": [],
+            },
+        },
+        "matchData": {
+            "m1": {"info": {"participants": [{"puuid": "p-1", "win": True, "gameEndedInEarlySurrender": False}]}},
+            "m2": {"info": {"participants": [{"puuid": "p-1", "win": False, "gameEndedInEarlySurrender": False}]}},
+        },
+        "matchmakingQueue": [],
+    }
+    monkeypatch.setattr(activity_server, "load_json_data", lambda: store)
+    monkeypatch.setattr(activity_server, "get_guild_member", AsyncMock(side_effect=lambda g, uid: members_by_id.get(int(uid))))
+
+    app = activity_server.create_activity_app()
+    async with TestClient(TestServer(app)) as client:
+        # Unauthenticated rejected
+        assert (await client.get("/api/leaderboard")).status == 401
+
+        tok = activity_server.create_session_token("10", "1", display_name="Alpha")
+        hdr = {"Authorization": f"Bearer {tok}"}
+
+        # Default excludes secondary accounts and renumbers positions
+        resp = await client.get("/api/leaderboard", headers=hdr)
+        assert resp.status == 200
+        data = await resp.json()
+        assert data["totalCount"] == 2
+        assert [e["fullName"] for e in data["entries"]] == ["AlphaMain#EUW", "BetaMain#EUW"]
+        assert [e["position"] for e in data["entries"]] == [1, 2]
+        assert data["entries"][0]["avatarUrl"] == "https://cdn.discordapp.com/avatars/10/a.png"
+        assert data["entries"][0]["last5"][:2] == ["win", "loss"]
+
+        # includeSecondaries=true returns all accounts with raw leaderboard positions
+        resp_all = await client.get("/api/leaderboard?includeSecondaries=true", headers=hdr)
+        assert resp_all.status == 200
+        data_all = await resp_all.json()
+        assert data_all["totalCount"] == 3
+        assert [e["fullName"] for e in data_all["entries"]] == ["AlphaMain#EUW", "AlphaSmurf#EUW", "BetaMain#EUW"]
+        assert [e["position"] for e in data_all["entries"]] == [1, 2, 3]
+
+
+
 

@@ -3,19 +3,25 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>The Race — Captain Draft</title>
-  <link rel="stylesheet" href="/static/styles.css?v=5" />
+  <title>The Race</title>
+  <link rel="stylesheet" href="/static/styles.css?v=6" />
 </head>
 <body>
   <div id="app" class="app-shell">
     <header class="topbar">
-      <div class="brand">
+      <div class="brand" id="brand-home" role="button" tabindex="0" title="Main Menu">
         <span class="brand-badge">⚔️</span>
         <div>
           <h1>The Race</h1>
-          <p class="subtitle">Captain Draft</p>
+          <p id="topbar-subtitle" class="subtitle">Main Menu</p>
         </div>
       </div>
+
+      <nav id="main-nav" class="main-nav hidden" aria-label="Activity Navigation">
+        <button id="nav-menu" class="nav-pill active" type="button">Menu</button>
+        <button id="nav-leaderboard" class="nav-pill" type="button">Leaderboard</button>
+        <button id="nav-matchmaking" class="nav-pill" type="button">Matchmaking</button>
+      </nav>
 
       <div id="turn-banner" class="turn-banner hidden">
         <span id="turn-text">Waiting for draft…</span>
@@ -35,8 +41,71 @@
       <div class="state-card">
         <div class="spinner"></div>
         <h2 id="auth-title">Connecting to Discord Activity…</h2>
-        <p id="auth-message">Verifying your server membership and draft session.</p>
+        <p id="auth-message">Verifying your server membership and session.</p>
       </div>
+    </main>
+
+    <main id="menu-screen" class="menu-screen hidden">
+      <div class="menu-hero">
+        <h2>Welcome to The Race</h2>
+        <p>Choose where you want to go.</p>
+      </div>
+      <div class="menu-grid">
+        <button id="card-leaderboard" class="menu-card menu-card-gold" type="button">
+          <span class="menu-card-icon">🏆</span>
+          <div class="menu-card-body">
+            <h3>Leaderboard</h3>
+            <p>Check the live server rankings, ranks, LP, recent matches, and accounts in Solo Queue.</p>
+          </div>
+          <span class="menu-card-badge" id="menu-lb-badge">View rankings</span>
+        </button>
+
+        <button id="card-matchmaking" class="menu-card menu-card-blue" type="button">
+          <span class="menu-card-icon">🎮</span>
+          <div class="menu-card-body">
+            <h3>Matchmaking</h3>
+            <p>Join the queue, adjust match settings, draft teams with captains, and view final rosters.</p>
+          </div>
+          <span class="menu-card-badge" id="menu-mm-badge">Queue: 0/10</span>
+        </button>
+      </div>
+    </main>
+
+    <main id="leaderboard-screen" class="leaderboard-screen hidden">
+      <section class="lobby-panel leaderboard-panel">
+        <div class="lobby-header">
+          <div>
+            <h2>Leaderboard</h2>
+            <p id="lb-subtitle" class="lobby-subtitle">Current server standings.</p>
+          </div>
+          <div class="lb-controls">
+            <label class="toggle-pill">
+              <input id="lb-include-secondaries" type="checkbox" />
+              <span>Show secondary accounts</span>
+            </label>
+            <button id="btn-lb-refresh" class="action-btn btn-admin" type="button">Refresh</button>
+          </div>
+        </div>
+
+        <div id="lb-loading" class="lobby-empty hidden">Loading leaderboard…</div>
+        <div id="lb-empty" class="lobby-empty hidden">No ranked summoners found yet.</div>
+
+        <div class="lb-table-wrap">
+          <table id="lb-table" class="lb-table hidden">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Player</th>
+                <th>Rank</th>
+                <th>LP</th>
+                <th>Score</th>
+                <th>Last 5</th>
+              </tr>
+            </thead>
+            <tbody id="lb-tbody"></tbody>
+          </table>
+        </div>
+      </section>
     </main>
 
     <main id="empty-screen" class="lobby-screen hidden">
@@ -173,6 +242,6 @@
     <div id="toast" class="toast hidden"></div>
   </div>
 
-  <script type="module" src="/static/app.js?v=5"></script>
+  <script type="module" src="/static/app.js?v=6"></script>
 </body>
 </html>

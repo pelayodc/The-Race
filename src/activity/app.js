@@ -14,6 +14,8 @@ const RANK_ICON_NAMES = {
 let sessionToken = null;
 let activityChannelId = null;
 let dismissedMatchFinishedAt = null;
+let currentView = "menu";
+let leaderboardData = null;
 let eventSource = null;
 let currentState = null;
 let timerInterval = null;
@@ -21,9 +23,28 @@ let remainingSeconds = 0;
 let timeoutSeconds = 90;
 
 const els = {
+  brandHome: document.getElementById("brand-home"),
+  topbarSubtitle: document.getElementById("topbar-subtitle"),
+  mainNav: document.getElementById("main-nav"),
+  navMenu: document.getElementById("nav-menu"),
+  navLeaderboard: document.getElementById("nav-leaderboard"),
+  navMatchmaking: document.getElementById("nav-matchmaking"),
   authScreen: document.getElementById("auth-screen"),
   authTitle: document.getElementById("auth-title"),
   authMessage: document.getElementById("auth-message"),
+  menuScreen: document.getElementById("menu-screen"),
+  cardLeaderboard: document.getElementById("card-leaderboard"),
+  cardMatchmaking: document.getElementById("card-matchmaking"),
+  menuLbBadge: document.getElementById("menu-lb-badge"),
+  menuMmBadge: document.getElementById("menu-mm-badge"),
+  leaderboardScreen: document.getElementById("leaderboard-screen"),
+  lbSubtitle: document.getElementById("lb-subtitle"),
+  lbIncludeSecondaries: document.getElementById("lb-include-secondaries"),
+  btnLbRefresh: document.getElementById("btn-lb-refresh"),
+  lbLoading: document.getElementById("lb-loading"),
+  lbEmpty: document.getElementById("lb-empty"),
+  lbTable: document.getElementById("lb-table"),
+  lbTbody: document.getElementById("lb-tbody"),
   emptyScreen: document.getElementById("empty-screen"),
   queuePill: document.getElementById("queue-pill"),
   modePill: document.getElementById("mode-pill"),
@@ -80,6 +101,9 @@ function showAuthError(title, message) {
   const spinner = els.authScreen.querySelector(".spinner");
   if (spinner) spinner.classList.add("hidden");
   els.authScreen.classList.remove("hidden");
+  els.mainNav.classList.add("hidden");
+  els.menuScreen.classList.add("hidden");
+  els.leaderboardScreen.classList.add("hidden");
   els.emptyScreen.classList.add("hidden");
   els.draftBoard.classList.add("hidden");
   els.resultScreen.classList.add("hidden");
@@ -321,9 +345,208 @@ function renderLastMatch(lastMatch) {
   (lastMatch.teamTwo || []).forEach((p) => els.resultTeamTwoList.appendChild(buildPlayerCard(p)));
 }
 
+function updateMenuBadges(state) {
+  if (!state) return;
+  if (state.active && state.draft) {
+    els.menuMmBadge.textContent = "Draft in progress";
+  } else {
+    els.menuMmBadge.textContent = `Queue: ${state.queueCount || 0}/10`;
+  }
+}
+
+function hideMainScreens() {
+  els.menuScreen.classList.add("hidden");
+  els.leaderboardScreen.classList.add("hidden");
+  els.emptyScreen.classList.add("hidden");
+  els.draftBoard.classList.add("hidden");
+  els.resultScreen.classList.add("hidden");
+  els.turnBanner.classList.add("hidden");
+  els.pickOrderBar.classList.add("hidden");
+}
+
+function navigateTo(view) {
+  currentView = view;
+  els.authScreen.classList.add("hidden");
+  els.mainNav.classList.remove("hidden");
+  els.navMenu.classList.toggle("active", view === "menu");
+  els.navLeaderboard.classList.toggle("active", view === "leaderboard");
+  els.navMatchmaking.classList.toggle("active", view === "matchmaking");
+
+  hideMainScreens();
+  if (view === "menu") {
+    els.topbarSubtitle.textContent = "Main Menu";
+    els.menuScreen.classList.remove("hidden");
+    if (currentState) updateMenuBadges(currentState);
+    return;
+  }
+
+  if (view === "leaderboard") {
+    els.topbarSubtitle.textContent = "Leaderboard";
+    els.leaderboardScreen.classList.remove("hidden");
+    fetchLeaderboard();
+    return;
+  }
+
+  els.topbarSubtitle.textContent = "Matchmaking";
+  if (currentState) renderState(currentState);
+}
+
+function renderLeaderboard(data) {
+  leaderboardData = data;
+  const entries = data?.entries || [];
+  els.lbLoading.classList.add("hidden");
+
+  if (entries.length === 0) {
+    els.lbTable.classList.add("hidden");
+    els.lbEmpty.classList.remove("hidden");
+    els.lbSubtitle.textContent = "No ranked players cached yet.";
+    return;
+  }
+
+  els.lbEmpty.classList.add("hidden");
+  els.lbTable.classList.remove("hidden");
+  const updatedText = data.updatedAt ? ` · Updated ${new Date(data.updatedAt).toLocaleString()}` : "";
+  els.lbSubtitle.textContent = `${entries.length} ${entries.length === 1 ? "player" : "players"}${updatedText}`;
+  els.menuLbBadge.textContent = `${entries.length} ranked`;
+
+  els.lbTbody.innerHTML = "";
+  entries.forEach((entry) => {
+    const tr = document.createElement("tr");
+
+    const tdPos = document.createElement("td");
+    tdPos.className = `lb-pos ${entry.position <= 3 ? `lb-pos-${entry.position}` : ""}`;
+    tdPos.textContent = `#${entry.position}`;
+    tr.appendChild(tdPos);
+
+    const tdPlayer = document.createElement("td");
+    const cell = document.createElement("div");
+    cell.className = "lb-player-cell";
+
+    const avatarWrap = document.createElement("div");
+    avatarWrap.className = "avatar-wrap";
+    if (entry.avatarUrl) {
+      const img = document.createElement("img");
+      img.className = "discord-avatar";
+      img.src = entry.avatarUrl;
+      img.alt = entry.displayName;
+      img.onerror = () => {
+        img.remove();
+        const fb = document.createElement("div");
+        fb.className = "rank-fallback";
+        fb.textContent = (entry.displayName || "?").charAt(0).toUpperCase();
+        avatarWrap.appendChild(fb);
+      };
+      avatarWrap.appendChild(img);
+    } else {
+      const fb = document.createElement("div");
+      fb.className = "rank-fallback";
+      fb.textContent = (entry.displayName || "?").charAt(0).toUpperCase();
+      avatarWrap.appendChild(fb);
+    }
+    cell.appendChild(avatarWrap);
+
+    const info = document.createElement("div");
+    info.className = "lb-player-info";
+    const nameRow = document.createElement("div");
+    nameRow.className = "lb-player-name";
+    nameRow.textContent = entry.displayName;
+    if (entry.inSoloQueue) {
+      const live = document.createElement("span");
+      live.className = "lb-live-badge";
+      live.textContent = "LIVE";
+      nameRow.appendChild(live);
+    }
+    info.appendChild(nameRow);
+
+    const sub = document.createElement("div");
+    sub.className = "lb-player-sub";
+    sub.textContent = entry.fullName;
+    info.appendChild(sub);
+    cell.appendChild(info);
+    tdPlayer.appendChild(cell);
+    tr.appendChild(tdPlayer);
+
+    const tdRank = document.createElement("td");
+    const rankWrap = document.createElement("div");
+    rankWrap.className = "lb-rank-cell";
+    const iconFile = entry.tier ? RANK_ICON_NAMES[entry.tier] : null;
+    if (iconFile) {
+      const icon = document.createElement("img");
+      icon.className = "lb-rank-icon";
+      icon.src = `/assets/ranks/${iconFile}`;
+      icon.alt = entry.tier;
+      rankWrap.appendChild(icon);
+    }
+    const rankText = document.createElement("span");
+    rankText.textContent = entry.tierLabel;
+    rankWrap.appendChild(rankText);
+    tdRank.appendChild(rankWrap);
+    tr.appendChild(tdRank);
+
+    const tdLp = document.createElement("td");
+    tdLp.textContent = `${entry.leaguePoints ?? 0} LP`;
+    tr.appendChild(tdLp);
+
+    const tdScore = document.createElement("td");
+    const scorePill = document.createElement("span");
+    scorePill.className = "score-pill";
+    scorePill.textContent = `${entry.score ?? 0} pts`;
+    tdScore.appendChild(scorePill);
+    tr.appendChild(tdScore);
+
+    const tdLast5 = document.createElement("td");
+    const last5Wrap = document.createElement("div");
+    last5Wrap.className = "lb-last5";
+    (entry.last5 || []).forEach((res) => {
+      const dot = document.createElement("span");
+      dot.className = `lb-dot lb-dot-${res}`;
+      dot.textContent = res === "win" ? "W" : res === "loss" ? "L" : res === "remake" ? "R" : "";
+      last5Wrap.appendChild(dot);
+    });
+    tdLast5.appendChild(last5Wrap);
+    tr.appendChild(tdLast5);
+
+    els.lbTbody.appendChild(tr);
+  });
+}
+
+async function fetchLeaderboard() {
+  if (!sessionToken) return;
+  els.lbEmpty.classList.add("hidden");
+  if (!leaderboardData) {
+    els.lbTable.classList.add("hidden");
+    els.lbLoading.classList.remove("hidden");
+  }
+  const includeSecondaries = Boolean(els.lbIncludeSecondaries.checked);
+  try {
+    const resp = await fetch(`/api/leaderboard?includeSecondaries=${includeSecondaries ? "true" : "false"}`, {
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      els.lbLoading.classList.add("hidden");
+      showToast(data.error || "Could not load leaderboard.");
+      return;
+    }
+    renderLeaderboard(data);
+  } catch (_err) {
+    els.lbLoading.classList.add("hidden");
+    showToast("Network error loading leaderboard.");
+  }
+}
+
 function renderState(state) {
   currentState = state;
   els.authScreen.classList.add("hidden");
+  els.mainNav.classList.remove("hidden");
+  updateMenuBadges(state);
+
+  if (currentView !== "matchmaking") {
+    return;
+  }
+
+  els.menuScreen.classList.add("hidden");
+  els.leaderboardScreen.classList.add("hidden");
 
   if (!state.active || !state.draft) {
     clearInterval(timerInterval);
@@ -411,6 +634,28 @@ async function postAction(url, body = {}, fallbackError = "Action failed.") {
 }
 
 function bindLobbyEvents() {
+  els.brandHome.addEventListener("click", () => {
+    if (sessionToken) navigateTo("menu");
+  });
+  els.brandHome.addEventListener("keydown", (evt) => {
+    if (sessionToken && (evt.key === "Enter" || evt.key === " ")) {
+      evt.preventDefault();
+      navigateTo("menu");
+    }
+  });
+  els.navMenu.addEventListener("click", () => navigateTo("menu"));
+  els.navLeaderboard.addEventListener("click", () => navigateTo("leaderboard"));
+  els.navMatchmaking.addEventListener("click", () => navigateTo("matchmaking"));
+  els.cardLeaderboard.addEventListener("click", () => navigateTo("leaderboard"));
+  els.cardMatchmaking.addEventListener("click", () => navigateTo("matchmaking"));
+
+  els.lbIncludeSecondaries.addEventListener("change", () => fetchLeaderboard());
+  els.btnLbRefresh.addEventListener("click", async () => {
+    els.btnLbRefresh.disabled = true;
+    await fetchLeaderboard();
+    els.btnLbRefresh.disabled = false;
+  });
+
   els.btnJoin.addEventListener("click", async () => {
     els.btnJoin.disabled = true;
     await postAction("/api/queue/join", { channelId: activityChannelId }, "Could not join queue.");
@@ -564,6 +809,7 @@ async function bootstrapDiscordActivity() {
 
   await discordSdk.commands.authenticate({ access_token: tokenData.access_token });
   sessionToken = tokenData.session_token;
+  navigateTo("menu");
   connectStream();
 }
 
