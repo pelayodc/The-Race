@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>The Race</title>
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="brand" id="brand-home" role="button" tabindex="0" title="Main Menu">
+        <span class="brand-badge">⚔️</span>
+        <div>
+          <h1>The Race</h1>
+          <p id="topbar-subtitle" class="subtitle">Main Menu</p>
+        </div>
+      </div>
+
+      <nav id="main-nav" class="main-nav hidden" aria-label="Activity Navigation">
+        <button id="nav-menu" class="nav-pill active" type="button">Menu</button>
+        <button id="nav-leaderboard" class="nav-pill" type="button">Leaderboard</button>
+        <button id="nav-matchmaking" class="nav-pill" type="button">Matchmaking</button>
+      </nav>
+
+      <div id="turn-banner" class="turn-banner hidden">
+        <span id="turn-text">Waiting for draft…</span>
+        <div class="timer-wrap">
+          <span id="timer-seconds">--s</span>
+          <div class="timer-bar"><div id="timer-fill" class="timer-fill"></div></div>
+        </div>
+      </div>
+
+      <div class="status-group">
+        <span id="connection-dot" class="dot offline" title="Disconnected"></span>
+        <span id="connection-label">Connecting…</span>
+      </div>
+    </header>
+
+    <main id="auth-screen" class="state-screen">
+      <div class="state-card">
+        <div class="spinner"></div>
+        <h2 id="auth-title">Connecting to Discord Activity…</h2>
+        <p id="auth-message">Verifying your server membership and session.</p>
+      </div>
+    </main>
+
+    <main id="menu-screen" class="menu-screen hidden">
+      <div class="menu-hero">
+        <h2>Welcome to The Race</h2>
+        <p>Choose where you want to go.</p>
+      </div>
+      <div class="menu-grid">
+        <button id="card-leaderboard" class="menu-card menu-card-gold" type="button">
+          <span class="menu-card-icon">🏆</span>
+          <div class="menu-card-body">
+            <h3>Leaderboard</h3>
+            <p>Check the live server rankings, ranks, LP, recent matches, and accounts in Solo Queue.</p>
+          </div>
+          <span class="menu-card-badge" id="menu-lb-badge">View rankings</span>
+        </button>
+
+        <button id="card-matchmaking" class="menu-card menu-card-blue" type="button">
+          <span class="menu-card-icon">🎮</span>
+          <div class="menu-card-body">
+            <h3>Matchmaking</h3>
+            <p>Join the queue, adjust match settings, draft teams with captains, and view final rosters.</p>
+          </div>
+          <span class="menu-card-badge" id="menu-mm-badge">Queue: 0/10</span>
+        </button>
+      </div>
+    </main>
+
+    <main id="leaderboard-screen" class="leaderboard-screen hidden">
+      <section class="lobby-panel leaderboard-panel">
+        <div class="lobby-header">
+          <div>
+            <h2>Leaderboard</h2>
+            <p id="lb-subtitle" class="lobby-subtitle">Current server standings.</p>
+          </div>
+          <div class="lb-controls">
+            <label class="toggle-pill">
+              <input id="lb-include-secondaries" type="checkbox" />
+              <span>Show secondary accounts</span>
+            </label>
+            <button id="btn-lb-refresh" class="action-btn btn-admin" type="button">Refresh</button>
+          </div>
+        </div>
+
+        <div id="lb-loading" class="lobby-empty hidden">Loading leaderboard…</div>
+        <div id="lb-empty" class="lobby-empty hidden">No ranked summoners found yet.</div>
+
+        <div class="lb-table-wrap">
+          <table id="lb-table" class="lb-table hidden">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Player</th>
+                <th>Rank</th>
+                <th>LP</th>
+                <th>Score</th>
+                <th>Last 5</th>
+              </tr>
+            </thead>
+            <tbody id="lb-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <main id="empty-screen" class="lobby-screen hidden">
+      <section class="lobby-panel lobby-queue-panel">
+        <div class="lobby-header">
+          <div>
+            <h2>Match Lobby</h2>
+            <p class="lobby-subtitle">Join the queue, adjust settings, and start the match when ready.</p>
+          </div>
+          <div class="pill-row">
+            <span id="queue-pill" class="meta-pill">Queue: 0/10</span>
+            <span id="mode-pill" class="meta-pill">Mode: —</span>
+          </div>
+        </div>
+
+        <div class="lobby-actions">
+          <button id="btn-join" class="action-btn btn-join" type="button">Join Queue</button>
+          <button id="btn-leave" class="action-btn btn-leave hidden" type="button">Leave Queue</button>
+          <button id="btn-start" class="action-btn btn-start" type="button" disabled>Start Match</button>
+          <button id="btn-add-voice" class="action-btn btn-admin hidden" type="button">Add Users in My Voice Channel</button>
+        </div>
+
+        <div id="lobby-hint" class="lobby-hint hidden"></div>
+
+        <div class="column-header">
+          <h3>Participants</h3>
+          <span id="lobby-count" class="pool-count">0 players</span>
+        </div>
+        <div id="lobby-player-list" class="pool-grid"></div>
+        <div id="lobby-empty-players" class="lobby-empty">No players in queue yet. Be the first to join!</div>
+      </section>
+
+      <aside class="lobby-panel lobby-settings-panel">
+        <div class="settings-section">
+          <h3>My Settings</h3>
+          <label class="setting-field">
+            <span>Preferred Role</span>
+            <select id="select-my-role"></select>
+          </label>
+        </div>
+
+        <div class="settings-divider"></div>
+
+        <div class="settings-section">
+          <h3>Match Settings</h3>
+          <label class="setting-field">
+            <span>Team Mode</span>
+            <select id="select-team-mode"></select>
+          </label>
+          <label class="setting-field">
+            <span>Role Matching</span>
+            <select id="select-role-mode"></select>
+          </label>
+          <label class="setting-field">
+            <span>Role Source</span>
+            <select id="select-role-source"></select>
+          </label>
+          <label class="setting-field">
+            <span>Voice Channels</span>
+            <select id="select-voice-mode">
+              <option value="same">Same channel</option>
+              <option value="separate">Separate channels</option>
+            </select>
+          </label>
+          <label class="setting-field">
+            <span>Odd Players</span>
+            <select id="select-odd-policy"></select>
+          </label>
+        </div>
+
+        <p id="settings-lock-note" class="settings-note hidden"></p>
+      </aside>
+    </main>
+
+    <main id="draft-board" class="draft-board hidden">
+      <section class="team-column team-blue">
+        <div class="column-header">
+          <h2>Blue Team</h2>
+          <span id="blue-score" class="team-score">0 pts</span>
+        </div>
+        <div id="team-one-list" class="player-list"></div>
+      </section>
+
+      <section class="pool-column">
+        <div class="column-header">
+          <h2>Available Players</h2>
+          <span id="pool-count" class="pool-count">0 left</span>
+        </div>
+        <div id="pool-list" class="pool-grid"></div>
+      </section>
+
+      <section class="team-column team-red">
+        <div class="column-header">
+          <h2>Red Team</h2>
+          <span id="red-score" class="team-score">0 pts</span>
+        </div>
+        <div id="team-two-list" class="player-list"></div>
+      </section>
+    </main>
+
+    <main id="result-screen" class="result-screen hidden">
+      <div class="result-header">
+        <div>
+          <h2>Teams Ready</h2>
+          <p id="result-subtitle" class="result-subtitle">Final teams for the match.</p>
+        </div>
+        <button id="btn-back-lobby" class="action-btn btn-start" type="button">Back to Lobby</button>
+      </div>
+
+      <div class="result-teams">
+        <section class="team-column team-blue">
+          <div class="column-header">
+            <h2>Blue Team</h2>
+            <span id="result-blue-score" class="team-score">0 pts</span>
+          </div>
+          <div id="result-team-one-list" class="player-list"></div>
+        </section>
+
+        <section class="team-column team-red">
+          <div class="column-header">
+            <h2>Red Team</h2>
+            <span id="result-red-score" class="team-score">0 pts</span>
+          </div>
+          <div id="result-team-two-list" class="player-list"></div>
+        </section>
+      </div>
+    </main>
+
+    <footer id="pick-order-bar" class="pick-order-bar hidden">
+      <span class="order-label">Pick Order</span>
+      <div id="pick-order-strip" class="order-strip"></div>
+    </footer>
+
+    <div id="player-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="pm-name">
+      <div class="modal-card">
+        <div class="modal-header">
+          <div class="modal-profile">
+            <div id="pm-avatar-wrap" class="avatar-wrap"></div>
+            <div>
+              <div class="modal-title-row">
+                <h2 id="pm-name">Player</h2>
+                <span id="pm-live" class="lb-live-badge hidden">LIVE</span>
+              </div>
+              <p id="pm-fullname" class="modal-sub">—</p>
+            </div>
+          </div>
+          <button id="pm-close" class="modal-close" type="button" aria-label="Close">×</button>
+        </div>
+
+        <div id="pm-meta" class="modal-meta-row"></div>
+
+        <div id="pm-loading" class="lobby-empty hidden">Loading player details…</div>
+
+        <div id="pm-content" class="hidden">
+          <section class="modal-section">
+            <h3>Last 5 Matches Summary</h3>
+            <div id="pm-summary" class="summary-grid"></div>
+          </section>
+
+          <section class="modal-section" style="margin-top: 14px;">
+            <h3>Last 5 Matches</h3>
+            <div id="pm-games" class="games-list"></div>
+          </section>
+
+          <section id="pm-linked-section" class="modal-section hidden" style="margin-top: 14px;">
+            <h3>Linked Accounts</h3>
+            <div id="pm-linked" class="linked-accounts-list"></div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script type="module" src="/static/app.js?v=8"></script>
+</body>
+</html>

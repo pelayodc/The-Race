@@ -46,6 +46,8 @@ def register_events(bot):
             captainDraftTimeout.start()
         if not soloQChallenge.is_running():
             soloQChallenge.start()
+        from activity_server import start_activity_server
+        await start_activity_server()
 
     @bot.event
     async def on_voice_state_update(member, before, after):

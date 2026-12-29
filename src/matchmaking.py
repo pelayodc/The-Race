@@ -682,6 +682,19 @@ async def _finish_matchmaking_teams(guild, json_data, team_one, team_two, mode, 
                         pass
             return False, "Discord rejected the channel creation or member move request.", json_data
 
+    neutral_score = neutral_unlinked_score(players)
+    scores_available = has_valid_player_scores(players)
+    captain_ids = [str(cid) for cid in (json_data.get("matchmakingDraft") or {}).get("captainIds", [])]
+    json_data["lastMatchResult"] = {
+        "mode": mode,
+        "finishedAt": datetime.now(timezone.utc).isoformat(),
+        "captainIds": captain_ids,
+        "teamOne": [dict(player) for player in team_one],
+        "teamTwo": [dict(player) for player in team_two],
+        "teamOneScore": sum(player_score(player, neutral_score) for player in team_one),
+        "teamTwoScore": sum(player_score(player, neutral_score) for player in team_two),
+        "note": note,
+    }
     json_data["matchmakingQueue"] = []
     json_data["matchmakingDraft"] = None
     json_data["matchmakingTeamChannelIds"] = created_channels
@@ -692,8 +705,6 @@ async def _finish_matchmaking_teams(guild, json_data, team_one, team_two, mode, 
     json_data["matchmakingInProgress"] = False
     writeToJsonFile(jsonFile, json_data)
 
-    neutral_score = neutral_unlinked_score(players)
-    scores_available = has_valid_player_scores(players)
     team_one_score = sum(player_score(player, neutral_score) for player in team_one) if scores_available else "-"
     team_two_score = sum(player_score(player, neutral_score) for player in team_two) if scores_available else "-"
     role_mode = effective_matchmaking_role_mode(json_data)
@@ -745,6 +756,8 @@ async def start_matchmaking_queue(guild, json_data, starter_user_id=None):
         if is_draft_complete(json_data):
             return await finish_captain_draft_if_complete(guild, json_data)
         writeToJsonFile(jsonFile, json_data)
+        from activity_server import broadcast_draft_update
+        await broadcast_draft_update(json_data)
         captains = ", ".join(f"<@{captain_id}>" for captain_id in json_data["matchmakingDraft"]["captainIds"])
         return True, t(json_data, "matchmaking.draft_started", captains=captains), json_data
 
