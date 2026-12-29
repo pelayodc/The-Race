@@ -530,5 +530,127 @@ async def test_activity_leaderboard_endpoint(monkeypatch):
         assert (await resp_forced.json())["entries"][1]["displayName"] == "RenamedBetaNick"
 
 
+@pytest.mark.asyncio
+async def test_activity_leaderboard_player_detail_endpoint(monkeypatch):
+    activity_server._avatar_cache.clear()
+    members_by_id = {
+        10: SimpleNamespace(
+            id=10,
+            display_name="AlphaLive",
+            display_avatar=SimpleNamespace(url="https://cdn.discordapp.com/avatars/10/a.png"),
+        ),
+    }
+    allowed_guild = SimpleNamespace(id=1, get_member=lambda uid: members_by_id.get(int(uid)))
+    monkeypatch.setenv("DISCORD_GUILD_ID", "1")
+    monkeypatch.setattr(type(activity_server.bot), "guilds", property(lambda self: [allowed_guild]))
+
+    store = {
+        "botLanguage": "en",
+        "discordRolePreferences": {"10": {"playerRole": "mid"}},
+        "summoners": {
+            "AlphaMain#EUW": {
+                "puuid": "p-1",
+                "tier": "DIAMOND",
+                "rank": "II",
+                "leaguePoints": 45,
+                "score": 2145,
+                "leaderboardPosition": 1,
+                "discordUserId": 10,
+                "discordPrimary": True,
+                "recentMatchIds": ["m1", "m2", "m3"],
+            },
+            "AlphaSmurf#EUW": {
+                "puuid": "p-2",
+                "tier": "EMERALD",
+                "rank": "I",
+                "leaguePoints": 20,
+                "score": 1920,
+                "leaderboardPosition": 2,
+                "discordUserId": 10,
+                "discordPrimary": False,
+                "recentMatchIds": [],
+            },
+        },
+        "matchData": {
+            "m1": {
+                "info": {
+                    "gameDuration": 1800,
+                    "gameCreation": 1700000000000,
+                    "participants": [{
+                        "puuid": "p-1",
+                        "championName": "Ahri",
+                        "kills": 10,
+                        "deaths": 2,
+                        "assists": 8,
+                        "win": True,
+                        "gameEndedInEarlySurrender": False,
+                        "totalDamageDealtToChampions": 32000,
+                        "teamPosition": "MIDDLE",
+                        "totalMinionsKilled": 190,
+                        "neutralMinionsKilled": 10,
+                        "visionScore": 28,
+                        "challenges": {"killParticipation": 0.65},
+                    }],
+                },
+            },
+            "m2": {
+                "info": {
+                    "gameDuration": 1500,
+                    "gameCreation": 1699990000000,
+                    "participants": [{
+                        "puuid": "p-1",
+                        "championName": "Syndra",
+                        "kills": 4,
+                        "deaths": 6,
+                        "assists": 2,
+                        "win": False,
+                        "gameEndedInEarlySurrender": False,
+                        "totalDamageDealtToChampions": 18000,
+                        "teamPosition": "MIDDLE",
+                        "totalMinionsKilled": 160,
+                        "neutralMinionsKilled": 0,
+                        "visionScore": 16,
+                        "challenges": {"killParticipation": 0.4},
+                    }],
+                },
+            },
+        },
+        "matchmakingQueue": [],
+    }
+    monkeypatch.setattr(activity_server, "load_json_data", lambda: store)
+    monkeypatch.setattr(activity_server, "get_guild_member", AsyncMock(side_effect=lambda g, uid: members_by_id.get(int(uid))))
+
+    app = activity_server.create_activity_app()
+    async with TestClient(TestServer(app)) as client:
+        assert (await client.get("/api/leaderboard/player?fullName=AlphaMain%23EUW")).status == 401
+
+        tok = activity_server.create_session_token("10", "1", display_name="AlphaLive")
+        hdr = {"Authorization": f"Bearer {tok}"}
+
+        assert (await client.get("/api/leaderboard/player", headers=hdr)).status == 400
+        assert (await client.get("/api/leaderboard/player?fullName=Nobody%23EUW", headers=hdr)).status == 404
+
+        resp = await client.get("/api/leaderboard/player?fullName=AlphaMain%23EUW", headers=hdr)
+        assert resp.status == 200
+        data = await resp.json()
+        assert data["displayName"] == "AlphaLive"
+        assert data["avatarUrl"] == "https://cdn.discordapp.com/avatars/10/a.png"
+        assert data["rolePreference"] == "Mid"
+        assert len(data["recentGames"]) == 3
+        assert data["recentGames"][0]["champion"] == "Ahri"
+        assert data["recentGames"][0]["cs"] == 200
+        assert data["recentGames"][2]["cached"] is False
+        assert data["summary"]["wins"] == 1
+        assert data["summary"]["losses"] == 1
+        assert data["summary"]["kills"] == 14
+        assert data["summary"]["deaths"] == 8
+        assert data["summary"]["assists"] == 10
+        assert data["summary"]["kdaRatio"] == 3.0
+        assert data["summary"]["avgDamage"] == 25000
+        assert len(data["linkedAccounts"]) == 1
+        assert data["linkedAccounts"][0]["fullName"] == "AlphaSmurf#EUW"
+
+
+
 
 

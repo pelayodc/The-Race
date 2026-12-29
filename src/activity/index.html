@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>The Race</title>
-  <link rel="stylesheet" href="/static/styles.css?v=6" />
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -239,9 +239,48 @@
       <div id="pick-order-strip" class="order-strip"></div>
     </footer>
 
+    <div id="player-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="pm-name">
+      <div class="modal-card">
+        <div class="modal-header">
+          <div class="modal-profile">
+            <div id="pm-avatar-wrap" class="avatar-wrap"></div>
+            <div>
+              <div class="modal-title-row">
+                <h2 id="pm-name">Player</h2>
+                <span id="pm-live" class="lb-live-badge hidden">LIVE</span>
+              </div>
+              <p id="pm-fullname" class="modal-sub">—</p>
+            </div>
+          </div>
+          <button id="pm-close" class="modal-close" type="button" aria-label="Close">×</button>
+        </div>
+
+        <div id="pm-meta" class="modal-meta-row"></div>
+
+        <div id="pm-loading" class="lobby-empty hidden">Loading player details…</div>
+
+        <div id="pm-content" class="hidden">
+          <section class="modal-section">
+            <h3>Last 5 Matches Summary</h3>
+            <div id="pm-summary" class="summary-grid"></div>
+          </section>
+
+          <section class="modal-section" style="margin-top: 14px;">
+            <h3>Last 5 Matches</h3>
+            <div id="pm-games" class="games-list"></div>
+          </section>
+
+          <section id="pm-linked-section" class="modal-section hidden" style="margin-top: 14px;">
+            <h3>Linked Accounts</h3>
+            <div id="pm-linked" class="linked-accounts-list"></div>
+          </section>
+        </div>
+      </div>
+    </div>
+
     <div id="toast" class="toast hidden"></div>
   </div>
 
-  <script type="module" src="/static/app.js?v=7"></script>
+  <script type="module" src="/static/app.js?v=8"></script>
 </body>
 </html>

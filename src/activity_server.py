@@ -57,6 +57,7 @@ from persistent_messages import (
     refresh_configured_admin_message,
     refresh_configured_matchmaking_message,
 )
+from personal_report import cached_recent_games
 from solo_queue import is_summoner_in_solo_queue
 from state import (
     effective_matchmaking_separate_channels,
@@ -1117,6 +1118,136 @@ async def handle_get_leaderboard(request):
     return web.json_response(payload)
 
 
+def _summarize_recent_games(games):
+    cached = [g for g in games if g.get("cached")]
+    if not cached:
+        return {
+            "gamesCount": 0,
+            "wins": 0,
+            "losses": 0,
+            "remakes": 0,
+            "kills": 0,
+            "deaths": 0,
+            "assists": 0,
+            "kdaRatio": None,
+            "avgDamage": None,
+            "avgKillParticipation": None,
+            "avgCs": None,
+            "avgVision": None,
+        }
+    wins = len([g for g in cached if g.get("win") and not g.get("remake")])
+    losses = len([g for g in cached if g.get("win") is False and not g.get("remake")])
+    remakes = len([g for g in cached if g.get("remake")])
+    kills = sum(g.get("kills", 0) for g in cached)
+    deaths = sum(g.get("deaths", 0) for g in cached)
+    assists = sum(g.get("assists", 0) for g in cached)
+    damages = [g["damage"] for g in cached if g.get("damage") is not None]
+    kps = [g["killParticipation"] for g in cached if g.get("killParticipation") is not None]
+    cs_vals = [g["cs"] for g in cached if g.get("cs") is not None]
+    vision_vals = [g["vision"] for g in cached if g.get("vision") is not None]
+    return {
+        "gamesCount": len(cached),
+        "wins": wins,
+        "losses": losses,
+        "remakes": remakes,
+        "kills": kills,
+        "deaths": deaths,
+        "assists": assists,
+        "kdaRatio": round((kills + assists) / max(1, deaths), 2),
+        "avgDamage": round(sum(damages) / len(damages)) if damages else None,
+        "avgKillParticipation": round((sum(kps) / len(kps)) * 100) if kps else None,
+        "avgCs": round(sum(cs_vals) / len(cs_vals), 1) if cs_vals else None,
+        "avgVision": round(sum(vision_vals) / len(vision_vals), 1) if vision_vals else None,
+    }
+
+
+async def build_player_detail_payload_async(json_data, full_name, guild=None):
+    ensure_admin_state(json_data)
+    rebuild_discord_links_from_summoners(json_data)
+    summoners_map = json_data.get("summoners") or {}
+    summoner_data = summoners_map.get(full_name)
+    if not isinstance(summoner_data, dict):
+        return None
+
+    name, tagline = full_name.split("#", 1) if "#" in full_name else (full_name, "")
+    discord_uid = summoner_data.get("discordUserId")
+    fallback_name = summoner_data.get("discordDisplayName") or name
+    avatar_url, live_name = await _resolve_member_avatar_and_name(guild, discord_uid, fallback_name=fallback_name)
+
+    games = cached_recent_games(json_data, full_name, limit=5)
+    summary = _summarize_recent_games(games)
+
+    linked_accounts = []
+    if discord_uid:
+        uid_str = str(discord_uid)
+        for other_full_name, other_data in summoners_map.items():
+            if other_full_name == full_name or not isinstance(other_data, dict):
+                continue
+            if str(other_data.get("discordUserId") or "") != uid_str:
+                continue
+            o_tier = other_data.get("tier")
+            o_rank = other_data.get("rank")
+            linked_accounts.append({
+                "fullName": other_full_name,
+                "tier": o_tier,
+                "rank": o_rank,
+                "tierLabel": Rank.formatTierRank(o_tier, o_rank) if (o_tier and o_rank) else "Unranked",
+                "leaguePoints": other_data.get("leaguePoints", 0),
+                "score": other_data.get("score", 0),
+                "isPrimary": other_data.get("discordPrimary") is not False,
+            })
+        linked_accounts.sort(key=lambda item: (-int(item["isPrimary"]), -(item["score"] or 0)))
+
+    tier = summoner_data.get("tier")
+    rank = summoner_data.get("rank")
+    role_pref = None
+    if discord_uid:
+        pref = discord_role_preferences(json_data, str(discord_uid))
+        norm = normalize_matchmaking_role(pref.get("playerRole"))
+        role_pref = role_label(norm, json_data) if norm else None
+
+    safe_game_name = quote(name, safe="")
+    safe_tag = quote(tagline, safe="")
+    from types import SimpleNamespace
+    summoner_ns = SimpleNamespace(fullName=full_name, name=name, tagline=tagline, puuid=summoner_data.get("puuid"))
+
+    return {
+        "fullName": full_name,
+        "name": name,
+        "tagline": tagline,
+        "displayName": live_name or name,
+        "discordUserId": str(discord_uid) if discord_uid else None,
+        "avatarUrl": avatar_url,
+        "position": summoner_data.get("leaderboardPosition"),
+        "tier": tier,
+        "rank": rank,
+        "tierLabel": Rank.formatTierRank(tier, rank) if (tier and rank) else "Unranked",
+        "leaguePoints": summoner_data.get("leaguePoints", 0),
+        "score": summoner_data.get("score", 0),
+        "isSecondary": bool(discord_uid and summoner_data.get("discordPrimary") is False),
+        "inSoloQueue": is_summoner_in_solo_queue(json_data, summoner_ns),
+        "rolePreference": role_pref,
+        "dpmUrl": f"https://dpm.lol/{safe_game_name}-{safe_tag}",
+        "recentGames": games,
+        "summary": summary,
+        "linkedAccounts": linked_accounts,
+    }
+
+
+async def handle_get_leaderboard_player(request):
+    _session, guild, error_response = _authenticate_request(request)
+    if error_response:
+        return error_response
+    full_name = str(request.query.get("fullName") or "").strip()
+    if not full_name:
+        return web.json_response({"error": "missing_full_name"}, status=400)
+    json_data = ensure_admin_state(load_json_data())
+    payload = await build_player_detail_payload_async(json_data, full_name, guild=guild)
+    if payload is None:
+        return web.json_response({"error": "player_not_found"}, status=404)
+    return web.json_response(payload)
+
+
 @web.middleware
 async def no_cache_middleware(request, handler):
     response = await handler(request)
@@ -1132,6 +1263,7 @@ def create_activity_app():
     app.router.add_get("/api/config", handle_config)
     app.router.add_post("/api/token", handle_token)
     app.router.add_get("/api/leaderboard", handle_get_leaderboard)
+    app.router.add_get("/api/leaderboard/player", handle_get_leaderboard_player)
     app.router.add_get("/api/draft", handle_get_draft)
     app.router.add_post("/api/draft/pick", handle_pick_draft)
     app.router.add_get("/api/draft/stream", handle_draft_stream)

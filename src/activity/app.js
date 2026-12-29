@@ -45,6 +45,19 @@ const els = {
   lbEmpty: document.getElementById("lb-empty"),
   lbTable: document.getElementById("lb-table"),
   lbTbody: document.getElementById("lb-tbody"),
+  playerModal: document.getElementById("player-modal"),
+  pmAvatarWrap: document.getElementById("pm-avatar-wrap"),
+  pmName: document.getElementById("pm-name"),
+  pmLive: document.getElementById("pm-live"),
+  pmFullname: document.getElementById("pm-fullname"),
+  pmClose: document.getElementById("pm-close"),
+  pmMeta: document.getElementById("pm-meta"),
+  pmLoading: document.getElementById("pm-loading"),
+  pmContent: document.getElementById("pm-content"),
+  pmSummary: document.getElementById("pm-summary"),
+  pmGames: document.getElementById("pm-games"),
+  pmLinkedSection: document.getElementById("pm-linked-section"),
+  pmLinked: document.getElementById("pm-linked"),
   emptyScreen: document.getElementById("empty-screen"),
   queuePill: document.getElementById("queue-pill"),
   modePill: document.getElementById("mode-pill"),
@@ -412,6 +425,17 @@ function renderLeaderboard(data) {
   els.lbTbody.innerHTML = "";
   entries.forEach((entry) => {
     const tr = document.createElement("tr");
+    tr.className = "lb-row-clickable";
+    tr.tabIndex = 0;
+    tr.setAttribute("role", "button");
+    tr.setAttribute("aria-label", `View details for ${entry.displayName}`);
+    tr.addEventListener("click", () => openPlayerModal(entry.fullName, entry));
+    tr.addEventListener("keydown", (evt) => {
+      if (evt.key === "Enter" || evt.key === " ") {
+        evt.preventDefault();
+        openPlayerModal(entry.fullName, entry);
+      }
+    });
 
     const tdPos = document.createElement("td");
     tdPos.className = `lb-pos ${entry.position <= 3 ? `lb-pos-${entry.position}` : ""}`;
@@ -536,6 +560,252 @@ async function fetchLeaderboard(forceRefresh = false) {
   }
 }
 
+function formatDuration(seconds) {
+  if (!seconds) return "—";
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.floor(seconds % 60);
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+function formatCompactDamage(value) {
+  if (value === null || value === undefined) return "—";
+  return `${(value / 1000).toFixed(1)}k`;
+}
+
+function formatMatchDate(ms) {
+  if (!ms) return "";
+  try {
+    return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  } catch (_err) {
+    return "";
+  }
+}
+
+function closePlayerModal() {
+  els.playerModal.classList.add("hidden");
+}
+
+function renderPlayerModalAvatar(avatarUrl, name) {
+  els.pmAvatarWrap.innerHTML = "";
+  if (avatarUrl) {
+    const img = document.createElement("img");
+    img.className = "discord-avatar";
+    img.src = avatarUrl;
+    img.alt = name || "Player";
+    img.onerror = () => {
+      img.remove();
+      const fb = document.createElement("div");
+      fb.className = "rank-fallback";
+      fb.textContent = (name || "?").charAt(0).toUpperCase();
+      els.pmAvatarWrap.appendChild(fb);
+    };
+    els.pmAvatarWrap.appendChild(img);
+  } else {
+    const fb = document.createElement("div");
+    fb.className = "rank-fallback";
+    fb.textContent = (name || "?").charAt(0).toUpperCase();
+    els.pmAvatarWrap.appendChild(fb);
+  }
+}
+
+function renderPlayerModal(data) {
+  renderPlayerModalAvatar(data.avatarUrl, data.displayName);
+  els.pmName.textContent = data.displayName || data.name || "Player";
+  els.pmFullname.textContent = data.fullName || "";
+  els.pmLive.classList.toggle("hidden", !data.inSoloQueue);
+
+  els.pmMeta.innerHTML = "";
+  const rankPill = document.createElement("span");
+  rankPill.className = "meta-pill lb-rank-cell";
+  const iconFile = data.tier ? RANK_ICON_NAMES[data.tier] : null;
+  if (iconFile) {
+    const icon = document.createElement("img");
+    icon.className = "lb-rank-icon";
+    icon.src = `/assets/ranks/${iconFile}`;
+    icon.alt = data.tier;
+    rankPill.appendChild(icon);
+  }
+  const rt = document.createElement("span");
+  rt.textContent = `${data.tierLabel || "Unranked"} · ${data.leaguePoints ?? 0} LP`;
+  rankPill.appendChild(rt);
+  els.pmMeta.appendChild(rankPill);
+
+  const scorePill = document.createElement("span");
+  scorePill.className = "score-pill";
+  scorePill.textContent = `${data.score ?? 0} pts`;
+  els.pmMeta.appendChild(scorePill);
+
+  if (data.position) {
+    const posPill = document.createElement("span");
+    posPill.className = "meta-pill";
+    posPill.textContent = `Rank #${data.position}`;
+    els.pmMeta.appendChild(posPill);
+  }
+  if (data.rolePreference) {
+    const rolePill = document.createElement("span");
+    rolePill.className = "role-pill";
+    rolePill.textContent = `Role: ${data.rolePreference}`;
+    els.pmMeta.appendChild(rolePill);
+  }
+
+  // Summary grid
+  const s = data.summary || {};
+  els.pmSummary.innerHTML = "";
+  const stats = [
+    { label: "Record", value: s.gamesCount ? `${s.wins}W / ${s.losses}L${s.remakes ? ` / ${s.remakes}R` : ""}` : "—" },
+    { label: "KDA", value: s.kdaRatio != null ? `${s.kdaRatio.toFixed(2)} (${s.kills}/${s.deaths}/${s.assists})` : "—" },
+    { label: "Avg Damage", value: formatCompactDamage(s.avgDamage) },
+    { label: "Avg KP", value: s.avgKillParticipation != null ? `${s.avgKillParticipation}%` : "—" },
+    { label: "Avg CS", value: s.avgCs != null ? String(s.avgCs) : "—" },
+  ];
+  stats.forEach((st) => {
+    const box = document.createElement("div");
+    box.className = "summary-stat";
+    const lbl = document.createElement("span");
+    lbl.className = "summary-stat-label";
+    lbl.textContent = st.label;
+    const val = document.createElement("span");
+    val.className = "summary-stat-value";
+    val.textContent = st.value;
+    box.appendChild(lbl);
+    box.appendChild(val);
+    els.pmSummary.appendChild(box);
+  });
+
+  // Last 5 games list
+  els.pmGames.innerHTML = "";
+  const games = data.recentGames || [];
+  if (games.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "lobby-empty";
+    empty.textContent = "No recent matches cached for this account.";
+    els.pmGames.appendChild(empty);
+  } else {
+    games.forEach((game) => {
+      const card = document.createElement("div");
+      if (!game.cached) {
+        card.className = "game-card";
+        const meta = document.createElement("div");
+        meta.className = "game-meta";
+        meta.textContent = `Match ${game.matchId || ""} — details not cached yet.`;
+        card.appendChild(meta);
+        els.pmGames.appendChild(card);
+        return;
+      }
+
+      const resultKey = game.remake ? "remake" : (game.win ? "win" : "loss");
+      const resultLabel = game.remake ? "Remake" : (game.win ? "Win" : "Loss");
+      card.className = `game-card ${resultKey}`;
+
+      const main = document.createElement("div");
+      main.className = "game-main";
+
+      const champRow = document.createElement("div");
+      champRow.className = "game-champ";
+      const pill = document.createElement("span");
+      pill.className = `game-result-pill ${resultKey}`;
+      pill.textContent = resultLabel;
+      champRow.appendChild(pill);
+      const champName = document.createElement("span");
+      champName.textContent = game.champion || "Unknown";
+      champRow.appendChild(champName);
+      main.appendChild(champRow);
+
+      const meta = document.createElement("div");
+      meta.className = "game-meta";
+      const posText = game.position ? `${game.position} · ` : "";
+      const dateText = formatMatchDate(game.creation);
+      meta.textContent = `${posText}${formatDuration(game.duration)}${dateText ? ` · ${dateText}` : ""}`;
+      main.appendChild(meta);
+      card.appendChild(main);
+
+      const statsWrap = document.createElement("div");
+      statsWrap.className = "game-stats";
+      const kda = document.createElement("span");
+      kda.className = "game-kda";
+      kda.textContent = `${game.kills ?? 0}/${game.deaths ?? 0}/${game.assists ?? 0}`;
+      statsWrap.appendChild(kda);
+
+      const dmg = document.createElement("span");
+      dmg.textContent = `${formatCompactDamage(game.damage)} dmg`;
+      statsWrap.appendChild(dmg);
+
+      const cs = document.createElement("span");
+      cs.textContent = `${game.cs ?? 0} CS`;
+      statsWrap.appendChild(cs);
+
+      if (game.vision != null) {
+        const vis = document.createElement("span");
+        vis.textContent = `${game.vision} vis`;
+        statsWrap.appendChild(vis);
+      }
+      if (game.killParticipation != null) {
+        const kp = document.createElement("span");
+        kp.textContent = `${Math.round(game.killParticipation * 100)}% KP`;
+        statsWrap.appendChild(kp);
+      }
+      card.appendChild(statsWrap);
+      els.pmGames.appendChild(card);
+    });
+  }
+
+  // Linked accounts
+  const linked = data.linkedAccounts || [];
+  if (linked.length > 0) {
+    els.pmLinkedSection.classList.remove("hidden");
+    els.pmLinked.innerHTML = "";
+    linked.forEach((acc) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "linked-account-btn";
+      btn.textContent = `${acc.isPrimary ? "★ " : ""}${acc.fullName} · ${acc.tierLabel} (${acc.leaguePoints ?? 0} LP)`;
+      btn.addEventListener("click", () => openPlayerModal(acc.fullName));
+      els.pmLinked.appendChild(btn);
+    });
+  } else {
+    els.pmLinkedSection.classList.add("hidden");
+  }
+
+  els.pmLoading.classList.add("hidden");
+  els.pmContent.classList.remove("hidden");
+}
+
+async function openPlayerModal(fullName, previewEntry = null) {
+  if (!sessionToken || !fullName) return;
+  els.playerModal.classList.remove("hidden");
+  els.pmContent.classList.add("hidden");
+  els.pmLoading.classList.remove("hidden");
+  els.pmMeta.innerHTML = "";
+  if (previewEntry) {
+    renderPlayerModalAvatar(previewEntry.avatarUrl, previewEntry.displayName);
+    els.pmName.textContent = previewEntry.displayName || previewEntry.name;
+    els.pmFullname.textContent = previewEntry.fullName;
+    els.pmLive.classList.toggle("hidden", !previewEntry.inSoloQueue);
+  } else {
+    els.pmName.textContent = fullName;
+    els.pmFullname.textContent = "";
+    els.pmLive.classList.add("hidden");
+  }
+
+  try {
+    const resp = await fetch(`/api/leaderboard/player?fullName=${encodeURIComponent(fullName)}`, {
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      els.pmLoading.classList.add("hidden");
+      showToast(data.error || "Could not load player details.");
+      closePlayerModal();
+      return;
+    }
+    renderPlayerModal(data);
+  } catch (_err) {
+    els.pmLoading.classList.add("hidden");
+    showToast("Network error loading player details.");
+    closePlayerModal();
+  }
+}
+
 function renderState(state) {
   currentState = state;
   els.authScreen.classList.add("hidden");
@@ -655,6 +925,16 @@ function bindLobbyEvents() {
     els.btnLbRefresh.disabled = true;
     await fetchLeaderboard(true);
     els.btnLbRefresh.disabled = false;
+  });
+
+  els.pmClose.addEventListener("click", closePlayerModal);
+  els.playerModal.addEventListener("click", (evt) => {
+    if (evt.target === els.playerModal) closePlayerModal();
+  });
+  document.addEventListener("keydown", (evt) => {
+    if (evt.key === "Escape" && !els.playerModal.classList.contains("hidden")) {
+      closePlayerModal();
+    }
   });
 
   els.btnJoin.addEventListener("click", async () => {
