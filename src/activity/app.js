@@ -510,7 +510,7 @@ function renderLeaderboard(data) {
   });
 }
 
-async function fetchLeaderboard() {
+async function fetchLeaderboard(forceRefresh = false) {
   if (!sessionToken) return;
   els.lbEmpty.classList.add("hidden");
   if (!leaderboardData) {
@@ -518,8 +518,9 @@ async function fetchLeaderboard() {
     els.lbLoading.classList.remove("hidden");
   }
   const includeSecondaries = Boolean(els.lbIncludeSecondaries.checked);
+  const query = `includeSecondaries=${includeSecondaries ? "true" : "false"}${forceRefresh ? "&refresh=true" : ""}`;
   try {
-    const resp = await fetch(`/api/leaderboard?includeSecondaries=${includeSecondaries ? "true" : "false"}`, {
+    const resp = await fetch(`/api/leaderboard?${query}`, {
       headers: { Authorization: `Bearer ${sessionToken}` },
     });
     const data = await resp.json();
@@ -652,7 +653,7 @@ function bindLobbyEvents() {
   els.lbIncludeSecondaries.addEventListener("change", () => fetchLeaderboard());
   els.btnLbRefresh.addEventListener("click", async () => {
     els.btnLbRefresh.disabled = true;
-    await fetchLeaderboard();
+    await fetchLeaderboard(true);
     els.btnLbRefresh.disabled = false;
   });
 

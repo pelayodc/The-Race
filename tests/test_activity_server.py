@@ -509,6 +509,25 @@ async def test_activity_leaderboard_endpoint(monkeypatch):
         assert data_all["totalCount"] == 3
         assert [e["fullName"] for e in data_all["entries"]] == ["AlphaMain#EUW", "AlphaSmurf#EUW", "BetaMain#EUW"]
         assert [e["position"] for e in data_all["entries"]] == [1, 2, 3]
+        assert [e["displayName"] for e in data_all["entries"]] == ["AlphaMain", "AlphaSmurf", "BetaMain"]
+
+        # Simulate stale legacy 2-tuple cache + outdated JSON discordDisplayName + uncached member
+        store["summoners"]["BetaMain#EUW"]["discordDisplayName"] = "OldBetaNick"
+        activity_server._avatar_cache[(1, "20")] = ("https://cdn.discordapp.com/avatars/20/b.png", 9999999999.0)
+        allowed_guild.get_member = lambda uid: None
+        members_by_id[20].display_name = "FreshBetaNick"
+
+        resp_fresh = await client.get("/api/leaderboard", headers=hdr)
+        assert resp_fresh.status == 200
+        fresh_data = await resp_fresh.json()
+        assert fresh_data["entries"][1]["displayName"] == "FreshBetaNick"
+
+        # Simulate nickname change while cached; refresh=true bypasses cache
+        members_by_id[20].display_name = "RenamedBetaNick"
+        resp_cached = await client.get("/api/leaderboard", headers=hdr)
+        assert (await resp_cached.json())["entries"][1]["displayName"] == "FreshBetaNick"
+        resp_forced = await client.get("/api/leaderboard?refresh=true", headers=hdr)
+        assert (await resp_forced.json())["entries"][1]["displayName"] == "RenamedBetaNick"
 
 
 

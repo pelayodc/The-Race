@@ -253,6 +253,30 @@ def _all_relevant_players(json_data):
     return result
 
 
+def _unpack_cached_member(cached):
+    if not cached:
+        return None, None, 0.0, False
+    if len(cached) == 3:
+        return cached[0], cached[1], cached[2], True
+    return cached[0], None, cached[1], False
+
+
+def _member_display_name(guild, user_id, fallback_name=None):
+    uid_str = str(user_id)
+    if guild and uid_str.isdigit():
+        get_member = getattr(guild, "get_member", None)
+        member = get_member(int(uid_str)) if callable(get_member) else None
+        name = getattr(member, "display_name", None) if member else None
+        if name:
+            return str(name)
+        cached = _avatar_cache.get((guild.id, uid_str))
+        if cached:
+            _url, cached_name, expires_at, _has_name = _unpack_cached_member(cached)
+            if cached_name and expires_at > time.time():
+                return str(cached_name)
+    return fallback_name
+
+
 async def _resolve_avatar_urls(guild, json_data):
     avatar_map = {}
     if not guild:
@@ -264,20 +288,24 @@ async def _resolve_avatar_urls(guild, json_data):
         member = get_member(int(uid_str)) if callable(get_member) else None
         if member:
             url = _member_avatar_from_obj(member)
+            name = getattr(member, "display_name", None)
             avatar_map[uid_str] = url
-            _avatar_cache[(guild.id, uid_str)] = (url, now + AVATAR_CACHE_TTL_SECONDS)
+            _avatar_cache[(guild.id, uid_str)] = (url, name, now + AVATAR_CACHE_TTL_SECONDS)
             continue
 
         cached = _avatar_cache.get((guild.id, uid_str))
-        if cached and cached[1] > now:
-            avatar_map[uid_str] = cached[0]
-            continue
+        if cached:
+            cached_url, _cached_name, expires_at, has_name = _unpack_cached_member(cached)
+            if expires_at > now and has_name:
+                avatar_map[uid_str] = cached_url
+                continue
 
         fetched = await get_guild_member(guild, uid_str)
         url = _member_avatar_from_obj(fetched)
+        name = getattr(fetched, "display_name", None) if fetched else None
         avatar_map[uid_str] = url
-        ttl = AVATAR_CACHE_TTL_SECONDS if url else 60
-        _avatar_cache[(guild.id, uid_str)] = (url, now + ttl)
+        ttl = AVATAR_CACHE_TTL_SECONDS if (url or name) else 60
+        _avatar_cache[(guild.id, uid_str)] = (url, name, now + ttl)
     return avatar_map
 
 
@@ -287,9 +315,10 @@ def _serialize_player(json_data, player, captain_ids, neutral_score, guild=None,
     rank = player.get("rank")
     lp = player.get("leaguePoints")
     tier_label = Rank.formatTierRank(tier, rank) if tier else "Unranked"
+    fallback_name = player.get("displayName") or player.get("summonerFullName") or uid
     return {
         "userId": uid,
-        "displayName": player.get("displayName") or player.get("summonerFullName") or uid,
+        "displayName": _member_display_name(guild, uid, fallback_name=fallback_name),
         "summonerFullName": player.get("summonerFullName") or "Unlinked",
         "avatarUrl": _member_avatar_url(guild, uid, avatar_map=avatar_map),
         "tier": tier,
@@ -972,7 +1001,7 @@ async def handle_add_voice_channel(request):
     return web.json_response({"ok": True, "message": message, "state": state_payload})
 
 
-async def _resolve_member_avatar_and_name(guild, user_id, fallback_name=None):
+async def _resolve_member_avatar_and_name(guild, user_id, fallback_name=None, force_refresh=False):
     if not user_id or not str(user_id).isdigit():
         return None, fallback_name
     uid_str = str(user_id)
@@ -981,21 +1010,26 @@ async def _resolve_member_avatar_and_name(guild, user_id, fallback_name=None):
         return None, fallback_name
     get_member = getattr(guild, "get_member", None)
     member = get_member(int(uid_str)) if callable(get_member) else None
-    if member:
+    if member and not force_refresh:
         url = _member_avatar_from_obj(member)
-        _avatar_cache[(guild.id, uid_str)] = (url, now + AVATAR_CACHE_TTL_SECONDS)
-        name = getattr(member, "display_name", None) or fallback_name
-        return url, name
+        name = getattr(member, "display_name", None)
+        _avatar_cache[(guild.id, uid_str)] = (url, name, now + AVATAR_CACHE_TTL_SECONDS)
+        return url, name or fallback_name
 
-    cached = _avatar_cache.get((guild.id, uid_str))
-    if cached and cached[1] > now:
-        return cached[0], fallback_name
+    if not force_refresh:
+        cached = _avatar_cache.get((guild.id, uid_str))
+        if cached:
+            cached_url, cached_name, expires_at, has_name = _unpack_cached_member(cached)
+            if expires_at > now and has_name:
+                return cached_url, cached_name or fallback_name
 
     fetched = await get_guild_member(guild, uid_str)
+    if fetched is None and member is not None:
+        fetched = member
     url = _member_avatar_from_obj(fetched)
-    ttl = AVATAR_CACHE_TTL_SECONDS if url else 60
-    _avatar_cache[(guild.id, uid_str)] = (url, now + ttl)
-    name = getattr(fetched, "display_name", None) if fetched else fallback_name
+    name = getattr(fetched, "display_name", None) if fetched else None
+    ttl = AVATAR_CACHE_TTL_SECONDS if (url or name) else 60
+    _avatar_cache[(guild.id, uid_str)] = (url, name, now + ttl)
     return url, name or fallback_name
 
 
@@ -1015,7 +1049,7 @@ def _serialize_last_five(summoner):
     return results
 
 
-async def build_leaderboard_payload_async(json_data, guild=None, include_secondaries=False):
+async def build_leaderboard_payload_async(json_data, guild=None, include_secondaries=False, force_refresh=False):
     ensure_admin_state(json_data)
     rebuild_discord_links_from_summoners(json_data)
     summoners = cached_leaderboard_summoners(json_data)
@@ -1031,11 +1065,13 @@ async def build_leaderboard_payload_async(json_data, guild=None, include_seconda
         summoner_data = summoners_map.get(summoner.fullName, {})
         discord_uid = summoner_data.get("discordUserId")
         fallback_name = summoner_data.get("discordDisplayName") or summoner.name
-        avatar_url, display_name = await _resolve_member_avatar_and_name(
+        avatar_url, live_name = await _resolve_member_avatar_and_name(
             guild,
             discord_uid,
-            fallback_name=fallback_name if not include_secondaries else summoner.name,
+            fallback_name=fallback_name,
+            force_refresh=force_refresh,
         )
+        display_name = summoner.name if include_secondaries else (live_name or summoner.name)
         safe_game_name = quote(summoner.name, safe="")
         safe_tag = quote(summoner.tagline, safe="")
         entries.append({
@@ -1043,7 +1079,7 @@ async def build_leaderboard_payload_async(json_data, guild=None, include_seconda
             "fullName": summoner.fullName,
             "name": summoner.name,
             "tagline": summoner.tagline,
-            "displayName": display_name or summoner.name,
+            "displayName": display_name,
             "discordUserId": str(discord_uid) if discord_uid else None,
             "avatarUrl": avatar_url,
             "tier": summoner.tier,
@@ -1070,11 +1106,13 @@ async def handle_get_leaderboard(request):
     if error_response:
         return error_response
     include_secondaries = request.query.get("includeSecondaries", "false").lower() in ("1", "true", "yes")
+    force_refresh = request.query.get("refresh", "false").lower() in ("1", "true", "yes")
     json_data = ensure_admin_state(load_json_data())
     payload = await build_leaderboard_payload_async(
         json_data,
         guild=guild,
         include_secondaries=include_secondaries,
+        force_refresh=force_refresh,
     )
     return web.json_response(payload)
 
