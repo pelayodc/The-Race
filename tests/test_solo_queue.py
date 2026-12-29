@@ -1,7 +1,10 @@
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import disnake
 import pytest
 
+import solo_queue
 from solo_queue import (
     handle_game_finished,
     handle_game_started,
@@ -32,10 +35,84 @@ def test_visible_targets_excludes_secondaries_deduplicates_and_limits(make_summo
     assert len({target["playerId"] for target in targets}) == 25
 
 
+def test_visible_primary_summoners_and_subscriptions_helpers(make_summoner, no_database):
+    primary = make_summoner("Main#EUW", player_id="1", primary=True)
+    alt = make_summoner("Alt#EUW", player_id="1", primary=False)
+    unlinked = make_summoner("Solo#EUW")
+    data = {
+        "summoners": {
+            "Main#EUW": {"discordUserId": "1", "discordPrimary": True},
+            "Alt#EUW": {"discordUserId": "1", "discordPrimary": False},
+        },
+        "soloQueueSubscriptions": {"10": ["1", "2"], "20": ["2"]},
+        "soloQueueStatus": {"1": {"inGame": True}},
+    }
+
+    visible = solo_queue.visible_primary_summoners(data, [primary, alt, unlinked])
+    assert [s.fullName for s in visible] == ["Main#EUW", "Solo#EUW"]
+    assert solo_queue.is_subscribed(data, "10", "1") is True
+    assert solo_queue.is_subscribed(data, "20", "1") is False
+    assert solo_queue.subscriptions_for_player(data, "2") == ["10", "20"]
+    assert solo_queue.add_solo_queue_icon(data, primary, "Main").startswith(solo_queue.SOLO_QUEUE_ICON)
+    assert solo_queue.add_solo_queue_icon(data, alt, "Alt") == "Alt"
+    assert len(solo_queue.subscription_targets(data, [primary, alt])) == 1
+
+
+@pytest.mark.asyncio
+async def test_refresh_target_display_names_and_send_dm(monkeypatch, make_summoner):
+    targets = [{"playerId": "1", "displayName": "Old"}]
+    assert await solo_queue.refresh_target_display_names(targets, None) == targets
+
+    member = SimpleNamespace(display_name="NewName")
+    guild = SimpleNamespace(get_member=lambda uid: member if uid == 1 else None)
+    refreshed = await solo_queue.refresh_target_display_names(targets, guild)
+    assert refreshed[0]["displayName"] == "NewName"
+
+    user = SimpleNamespace(send=AsyncMock())
+    monkeypatch.setattr(solo_queue.bot, "get_user", lambda uid: user)
+    assert await solo_queue.send_dm("1", "hi") is True
+    user.send.assert_awaited_once_with("hi")
+
+    monkeypatch.setattr(solo_queue.bot, "get_user", lambda uid: None)
+    monkeypatch.setattr(
+        solo_queue.bot,
+        "fetch_user",
+        AsyncMock(side_effect=disnake.NotFound(SimpleNamespace(status=404, reason="NF", text=""), "missing")),
+    )
+    assert await solo_queue.send_dm("999", "hi") is False
+
+
+@pytest.mark.asyncio
+async def test_fetch_active_game_statuses(monkeypatch, make_summoner):
+    summoner = make_summoner("Player#EUW", puuid="p1")
+    summoner.platform = "EUW1"
+
+    monkeypatch.setattr(solo_queue, "riot_get_status", lambda *a, **k: (False, None, 30, 429))
+    assert await solo_queue.fetch_active_game(summoner) is None
+
+    monkeypatch.setattr(solo_queue, "riot_get_status", lambda *a, **k: (True, {}, 0, 404))
+    assert await solo_queue.fetch_active_game(summoner) == {"inGame": False}
+
+    monkeypatch.setattr(
+        solo_queue,
+        "riot_get_status",
+        lambda *a, **k: (
+            True,
+            {"gameQueueConfigId": 420, "gameId": 555, "gameStartTime": 12345},
+            0,
+            200,
+        ),
+    )
+    assert await solo_queue.fetch_active_game(summoner) == {
+        "inGame": True,
+        "gameId": "555",
+        "gameStartTime": 12345,
+        "queueId": 420,
+    }
+
+
 @pytest.mark.asyncio
 async def test_toggle_subscription_requires_dm_before_persisting(monkeypatch, make_summoner, no_database):
-    import solo_queue
-
     writes = []
     monkeypatch.setattr(solo_queue, "writeToJsonFile", lambda path, data: writes.append(data.copy()))
     monkeypatch.setattr(solo_queue, "send_dm", AsyncMock(return_value=False))
@@ -67,8 +144,6 @@ async def test_toggle_subscription_requires_dm_before_persisting(monkeypatch, ma
 
 @pytest.mark.asyncio
 async def test_solo_queue_start_pending_and_finish_flow(monkeypatch, make_summoner, no_database):
-    import solo_queue
-
     monkeypatch.setattr(solo_queue, "notify_subscribers", AsyncMock(return_value=["99"]))
     monkeypatch.setattr(solo_queue, "log_event", lambda *args, **kwargs: None)
     summoner = make_summoner("Player#EUW", player_id="10", score=500, lp=50, puuid="puuid-player")
@@ -109,3 +184,42 @@ async def test_solo_queue_start_pending_and_finish_flow(monkeypatch, make_summon
     assert await retry_pending_finishes(json_data, target) is True
     assert json_data["soloQueuePendingFinish"] == {}
     assert json_data["soloQueueStatus"]["10"]["inGame"] is False
+
+
+@pytest.mark.asyncio
+async def test_update_solo_queue_status_prunes_starts_and_finishes(monkeypatch, make_summoner, no_database):
+    monkeypatch.setattr(solo_queue, "writeToJsonFile", lambda *a, **k: None)
+    monkeypatch.setattr(solo_queue, "notify_subscribers", AsyncMock(return_value=["99"]))
+    monkeypatch.setattr(solo_queue, "log_event", lambda *a, **k: None)
+
+    summoner = make_summoner("Player#EUW", player_id="10", score=500, lp=50, puuid="p10")
+    data = {
+        "botLanguage": "en",
+        "summoners": {"Player#EUW": {"discordUserId": "10", "discordPrimary": True}},
+        "soloQueueStatus": {"stale": {"inGame": True}},
+        "soloQueuePendingFinish": {},
+        "soloQueueSubscriptions": {"99": ["10"]},
+        "matchData": {},
+    }
+
+    # First tick: stale removed, player starts game
+    monkeypatch.setattr(
+        solo_queue,
+        "fetch_active_game",
+        AsyncMock(return_value={"inGame": True, "gameId": "777", "gameStartTime": 100}),
+    )
+    changed, _ = await solo_queue.update_solo_queue_status(data, [summoner])
+    assert changed is True
+    assert "stale" not in data["soloQueueStatus"]
+    assert data["soloQueueStatus"]["10"]["inGame"] is True
+
+    # Second tick: player still in same game
+    changed, _ = await solo_queue.update_solo_queue_status(data, [summoner])
+    assert changed is False
+    assert data["soloQueueStatus"]["10"]["inGame"] is True
+
+    # Third tick: game ended
+    monkeypatch.setattr(solo_queue, "fetch_active_game", AsyncMock(return_value={"inGame": False}))
+    changed, _ = await solo_queue.update_solo_queue_status(data, [summoner])
+    assert changed is True
+    assert data["soloQueueStatus"]["10"]["inGame"] is False

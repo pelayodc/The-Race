@@ -6,15 +6,15 @@ from urllib.parse import quote
 import disnake
 import requests
 
-from discord_helpers import get_discord_channel, get_guild_member, send_ephemeral_response
+from discord_helpers import get_discord_channel, get_guild_member, require_allowed_guild, send_ephemeral_response
 from i18n import t
 from linked_accounts import find_summoner_key, normalize_tagline, rebuild_discord_links_from_summoners
 from solo_queue import add_solo_queue_icon, is_secondary_summoner_data, is_subscribed, is_summoner_in_solo_queue, refresh_target_display_names, subscription_targets, toggle_subscription
 from state import ensure_admin_state, leaderboard_channel_id, load_json_data, utc_now_iso
 from utils.auditUtils import log_event
-from utils.commonUtils import discordChannel, jsonFile, outputPath, riotApKey
+from utils.commonUtils import Rank, discordChannel, jsonFile, outputPath, riotApKey
 from utils.dataUtils import riotBackoffRemaining, riotBackoffTimestamp, update
-from utils.jsonUtils import openJsonFile, writeToJsonFile
+from utils.jsonUtils import writeToJsonFile
 
 
 def rank_icon(tier):
@@ -53,7 +53,7 @@ def recent_results_text(summoner, in_solo_queue=False):
         else:
             results.append("▫️")
     if in_solo_queue:
-        results[-1] = "🎮"
+        results = ["🎮"] + results[:4]
     return "".join(results)
 
 
@@ -162,7 +162,7 @@ async def leaderboard_embed(json_data, summoners, daily=False, date_str=None, gu
         if score_delta == 0 and games_delta:
             lp_delta = " (-0)"
 
-        tier_rank = f"{summoner.tier} {summoner.rank}"
+        tier_rank = Rank.formatTierRank(summoner.tier, summoner.rank)
         lp = f"{summoner.leaguePoints} LP"
         line_left = f"**{rank}** {name}"
         line_right = f"{rank_icon(summoner.tier)} {tier_rank} - **{lp}** {lp_delta}".rstrip()
@@ -202,6 +202,9 @@ class LeaderboardView(disnake.ui.View):
 
     @disnake.ui.button(label="Full leaderboard", style=disnake.ButtonStyle.blurple, custom_id="leaderboard:full")
     async def full_leaderboard(self, button: disnake.ui.Button, inter: disnake.MessageInteraction):
+        if not await require_allowed_guild(inter):
+            return
+        await inter.response.defer(ephemeral=True)
         json_data = ensure_admin_state(load_json_data())
         summoners = cached_leaderboard_summoners(json_data)
         embed = await leaderboard_embed(
@@ -217,18 +220,10 @@ class LeaderboardView(disnake.ui.View):
 
     @disnake.ui.button(label="Subscriptions", style=disnake.ButtonStyle.gray, custom_id="leaderboard:subscriptions")
     async def subscriptions(self, button: disnake.ui.Button, inter: disnake.MessageInteraction):
-        json_data = ensure_admin_state(load_json_data())
-        summoners = cached_leaderboard_summoners(json_data)
-        targets = subscription_targets(json_data, summoners)
-        targets = await refresh_target_display_names(targets, inter.guild)
-        if not targets:
-            await send_ephemeral_response(inter, t(json_data, "solo_queue.no_targets"))
+        if not await require_allowed_guild(inter):
             return
-        await send_ephemeral_response(
-            inter,
-            t(json_data, "solo_queue.menu_description"),
-            view=SoloQueueSubscriptionView(json_data, inter.author.id, targets)
-        )
+        from discord_menus import open_subscription_menu
+        await open_subscription_menu(inter)
 
 
 class SoloQueueSubscriptionSelect(disnake.ui.Select):
@@ -412,7 +407,7 @@ async def force_leaderboard_refresh(actor=None):
         log_event("leaderboard_force_refresh", actor=actor, status="error", summary=message, details={"channelId": str(leaderboard_channel_id(json_data))})
         return False, message, json_data
 
-    latest_json_data = openJsonFile(jsonFile) or json_data
+    latest_json_data = load_json_data()
     latest_json_data["leaderboardMessageId"] = await send_or_edit_leaderboard(channel, latest_json_data, summoners)
     writeToJsonFile(jsonFile, latest_json_data)
     message = t(json_data, "leaderboard.refresh_done", updated=bool(updated), count=len(summoners))
@@ -465,7 +460,8 @@ async def add_summoner_to_data(name, tagline, platform, region):
         return False, t(json_data, "leaderboard.already_added", summoner=summoner_full_name)
 
     response = requests.get(
-        f'https://{region}.api.riotgames.com/riot/account/v1/accounts/by-riot-id/{name}/{tagline}?api_key={riotApKey}'
+        f'https://{region}.api.riotgames.com/riot/account/v1/accounts/by-riot-id/{quote(name, safe="")}/{quote(tagline, safe="")}',
+        headers={"X-Riot-Token": riotApKey}, timeout=15, allow_redirects=False,
     )
     if response.status_code != 200:
         return False, t(json_data, "leaderboard.invalid_summoner", summoner=summoner_full_name)
@@ -475,7 +471,8 @@ async def add_summoner_to_data(name, tagline, platform, region):
     summoner_puuid = account_data['puuid']
 
     response = requests.get(
-        f'https://{platform}.api.riotgames.com/lol/summoner/v4/summoners/by-puuid/{summoner_puuid}?api_key={riotApKey}'
+        f'https://{platform}.api.riotgames.com/lol/summoner/v4/summoners/by-puuid/{quote(summoner_puuid, safe="")}',
+        headers={"X-Riot-Token": riotApKey}, timeout=15, allow_redirects=False,
     )
     if response.status_code != 200:
         return False, t(json_data, "leaderboard.profile_fetch_failed", summoner=summoner_full_name)

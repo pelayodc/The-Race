@@ -8,7 +8,7 @@ from discord_helpers import get_guild_member
 from i18n import t
 from state import ensure_admin_state, load_json_data, utc_now_iso
 from utils.auditUtils import log_event, system_actor
-from utils.commonUtils import riotApKey
+from utils.commonUtils import Rank, riotApKey
 from utils.dataUtils import riot_get_status
 from utils.jsonUtils import writeToJsonFile
 from utils.commonUtils import jsonFile
@@ -140,6 +140,31 @@ async def send_dm(user_id, message):
         return False
 
 
+def persist_subscription(json_data, subscriber_id, player_id, enabled):
+    from storage import database_enabled, update_runtime_value
+
+    def change(subscriptions):
+        values = [str(v) for v in subscriptions.get(subscriber_id, []) if str(v) != player_id]
+        if enabled:
+            values.append(player_id)
+        if values:
+            subscriptions[subscriber_id] = values
+        else:
+            subscriptions.pop(subscriber_id, None)
+        return subscriptions
+
+    if database_enabled():
+        json_data["soloQueueSubscriptions"] = update_runtime_value("soloQueueSubscriptions", {}, change)
+    else:
+        latest = load_json_data() or json_data
+        ensure_solo_queue_state(latest)
+        change(latest["soloQueueSubscriptions"])
+        writeToJsonFile(jsonFile, latest)
+        if latest is not json_data:
+            json_data.clear()
+            json_data.update(latest)
+
+
 async def toggle_subscription(json_data, subscriber_id, target):
     ensure_solo_queue_state(json_data)
     subscriber_id = str(subscriber_id)
@@ -148,27 +173,20 @@ async def toggle_subscription(json_data, subscriber_id, target):
     subscriptions = [str(value) for value in subscriptions]
 
     if player_id in subscriptions:
-        subscriptions.remove(player_id)
-        if subscriptions:
-            json_data["soloQueueSubscriptions"][subscriber_id] = subscriptions
-        else:
-            json_data["soloQueueSubscriptions"].pop(subscriber_id, None)
-        writeToJsonFile(jsonFile, json_data)
+        persist_subscription(json_data, subscriber_id, player_id, False)
         return True, t(json_data, "solo_queue.unsubscribed", summoner=target["summonerFullName"])
 
     message = t(json_data, "solo_queue.dm_confirmed", summoner=target["summonerFullName"])
     if not await send_dm(subscriber_id, message):
         return False, t(json_data, "solo_queue.dm_closed")
 
-    subscriptions.append(player_id)
-    json_data["soloQueueSubscriptions"][subscriber_id] = subscriptions
-    writeToJsonFile(jsonFile, json_data)
+    persist_subscription(json_data, subscriber_id, player_id, True)
     return True, t(json_data, "solo_queue.subscribed", summoner=target["summonerFullName"])
 
 
 async def fetch_active_game(summoner):
     ok, data, retry_after, status = riot_get_status(
-        f"https://{summoner.platform}.api.riotgames.com/lol/spectator/v5/active-games/by-summoner/{summoner.puuid}?api_key={riotApKey}",
+        f"https://{summoner.platform}.api.riotgames.com/lol/spectator/v5/active-games/by-summoner/{summoner.puuid}",
         f"active game for {summoner.fullName}",
         allowed_statuses=[404]
     )
@@ -239,11 +257,11 @@ async def handle_game_started(json_data, target, active_game):
         json_data,
         "solo_queue.dm_started",
         summoner=summoner.fullName,
-        tier=summoner.tier,
-        rank=summoner.rank,
+        tier=Rank.formatTierRank(summoner.tier, summoner.rank),
+        rank="",
         lp=summoner.leaguePoints,
         url=dpm_url(summoner)
-    )
+    ).replace(" ,", ",")
     status["notifiedStartUserIds"] = await notify_subscribers(json_data, player_id, message)
     json_data["soloQueueStatus"][player_id] = status
     log_event("solo_queue_started", actor=system_actor(), status="success", summary=f"{summoner.fullName} started a SoloQ.", details={"playerId": player_id, "gameId": status.get("gameId")})

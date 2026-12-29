@@ -2,7 +2,7 @@ import disnake
 from disnake import ApplicationCommandInteraction
 from disnake.ext import commands
 
-from discord_helpers import get_guild_member, require_admin_interaction, send_ephemeral_inter_send
+from discord_helpers import format_patch_notes_message, get_guild_member, require_admin_interaction, send_ephemeral_inter_send
 from i18n import t
 from leaderboard import add_summoner_to_data, remove_summoner_from_data
 from linked_accounts import find_summoner_key, link_summoner_to_discord, normalize_tagline, primary_summoner_for_user, request_discord_link, set_primary_summoner_for_user, unlink_summoner_from_discord
@@ -16,6 +16,19 @@ from utils.jsonUtils import openJsonFile, writeToJsonFile
 
 
 def register_commands(bot):
+    @bot.slash_command_check
+    async def allowed_server(inter):
+        from state import guild_is_allowed
+        if guild_is_allowed(inter.guild):
+            return True
+        await send_ephemeral_inter_send(inter, t(ensure_admin_state(load_json_data()), "common.server_only"))
+        return False
+
+    @bot.slash_command(name="soloq_challenge", description="Open SoloQ Challenge registration, standings and Blue Shells")
+    async def soloqchallenge(inter: ApplicationCommandInteraction):
+        from challenge_ui import open_challenge
+        await open_challenge(inter)
+
     @bot.slash_command(description="Full list of summoners")
     async def list(inter: ApplicationCommandInteraction):
         await inter.response.defer()
@@ -49,15 +62,15 @@ def register_commands(bot):
             await inter.send(embed=embed, view=view)
 
     @bot.slash_command(description="Patch notes")
+    @commands.cooldown(1, 60, commands.BucketType.guild)
     async def patch(inter: ApplicationCommandInteraction):
+        if not await require_admin_interaction(inter):
+            return
         await inter.response.defer()
         update_available, updated_patch, days_ago, days_till_next, full_url, image_path = checkForNewPatchNotes(jsonFile, True)
         if update_available:
-            # print("There is a new patch available. Patch version:", updated_patch, full_url, "Image saved at:", image_path)
-            message = (f'Patch {updated_patch}\n'
-                       f'{"tomorrow" if days_ago == -1 else "today" if days_ago == 0 else "yesterday" if days_ago == 1 else f"{days_ago} days ago"}\n'
-                       f'{"" if days_ago < 1 or days_till_next == 13 or days_till_next == 0 else f"next patch in: {days_till_next} days"}\n'
-                       f'{full_url}')
+            json_data = ensure_admin_state(load_json_data())
+            message = format_patch_notes_message(json_data, updated_patch, days_ago, days_till_next, full_url)
             if image_path:
                 with open(image_path, 'rb') as f:
                     image = disnake.File(f)
@@ -69,6 +82,8 @@ def register_commands(bot):
 
     @bot.slash_command(name="admin_matchmaking", description="Create or refresh the matchmaking message")
     async def matchmaking(inter: ApplicationCommandInteraction):
+        if not await require_admin_interaction(inter):
+            return
         await inter.response.defer(ephemeral=True)
         message_id = await setup_matchmaking_message()
         if message_id:
@@ -135,6 +150,7 @@ def register_commands(bot):
         await send_ephemeral_inter_send(inter, message)
 
     @bot.slash_command(name="link_discord", description="Request linking your Discord to a leaderboard summoner")
+    @commands.cooldown(5, 60, commands.BucketType.user)
     async def link_discord(inter: ApplicationCommandInteraction, name: str, tagline: str):
         await inter.response.defer(ephemeral=True)
         json_data = ensure_admin_state(load_json_data())
@@ -214,6 +230,8 @@ def register_commands(bot):
 
     @bot.slash_command(description="Add summoner to the list")
     async def add(inter: ApplicationCommandInteraction, name: str, tagline: str, platform: str = commands.Param(choices=platforms), region: str = commands.Param(choices=regions)):
+        if not await require_admin_interaction(inter):
+            return
         await inter.response.defer(ephemeral=True)
         json_data = ensure_admin_state(load_json_data())
         if not leaderboard_chat_commands_enabled(json_data):
@@ -229,6 +247,8 @@ def register_commands(bot):
 
     @bot.slash_command(description="Remove summoner from the list")
     async def remove(inter: ApplicationCommandInteraction, name: str, tagline: str):
+        if not await require_admin_interaction(inter):
+            return
         await inter.response.defer(ephemeral=True)
         json_data = ensure_admin_state(load_json_data())
         if not leaderboard_chat_commands_enabled(json_data):

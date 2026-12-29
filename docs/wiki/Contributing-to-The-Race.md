@@ -8,11 +8,12 @@ Read `CONTRIBUTING.md` before opening a pull request. Contributions should avoid
 
 Use [[Code Map|Code-Map]] before editing:
 
-- Leaderboard, daily image, summoner add/remove: `src/leaderboard.py`, `src/utils/dataUtils.py`, `src/utils/drawUtils.py`.
+- Leaderboard, daily image, summoner add/remove: `src/leaderboard.py`, `src/solo_queue.py`, `src/utils/dataUtils.py`, `src/utils/drawUtils.py`.
 - Admin panel and operations: `src/admin_panel.py`, `src/persistent_messages.py`, `src/discord_helpers.py`.
 - Matchmaking: `src/matchmaking.py`, `src/state.py`.
 - Linked accounts: `src/linked_accounts.py`, `src/bot_commands.py`.
 - Personal reports: `src/personal_report.py`.
+- Storage and migrations: `src/storage.py`.
 - Translations: `src/i18n.py`, `src/locales/`.
 
 ## Project Expectations
@@ -62,6 +63,8 @@ Use verification that matches the change:
 - Image rendering: generate and visually inspect a sample image.
 - Documentation change: verify links, source paths, README length, and required sections.
 
+Note: `img/coverage.svg` is updated automatically by the `CI` workflow on pushes to `main` or `master` using the full PostgreSQL-backed test run.
+
 ## Relationship to `CONTRIBUTING.md`
 
-`CONTRIBUTING.md` remains the general contribution policy. This page adds The Race-specific maintenance expectations for Discord workflows, Riot API behavior, JSON state, image generation, localization, and documentation.
+`CONTRIBUTING.md` remains the general contribution policy. This page adds The Race-specific maintenance expectations for Discord workflows, Riot API behavior, PostgreSQL runtime state, image generation, localization, and documentation.

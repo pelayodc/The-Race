@@ -1,0 +1,3 @@
+{$ACTIVITY_DOMAIN:localhost} {
+    reverse_proxy bot:{$ACTIVITY_PORT:8080}
+}

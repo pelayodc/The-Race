@@ -11,9 +11,15 @@
 /.env
 /src/.env
 /src/data.json
+/src/logs/
 /src/Daily Rank list.png
 /src/Rank list.png
+/Daily Rank list.png
+/Rank list.png
+/src/Imgs/Champ icons/
+/src/Imgs/patch highlights/
 __pycache__/
 *.pyc
 .coverage
 coverage.xml
+/simulation-report/

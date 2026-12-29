@@ -148,6 +148,8 @@ async def refresh_matchmaking_message(channel, json_data=None):
             message = await channel.fetch_message(int(message_id))
             await message.edit(content=None, embed=embed, view=view)
             print(f"Updated matchmaking message {message.id}")
+            from activity_server import broadcast_draft_update
+            await broadcast_draft_update(json_data)
             return message.id
         except (disnake.NotFound, disnake.Forbidden, disnake.HTTPException, ValueError) as error:
             print(f"Could not update matchmaking message {message_id}: {error}")
@@ -157,6 +159,8 @@ async def refresh_matchmaking_message(channel, json_data=None):
     json_data["matchmakingMessageId"] = message.id
     writeToJsonFile(jsonFile, json_data)
     print(f"Created matchmaking message {message.id}")
+    from activity_server import broadcast_draft_update
+    await broadcast_draft_update(json_data)
     return message.id
 
 async def refresh_admin_message(channel, json_data=None):

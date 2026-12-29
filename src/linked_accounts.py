@@ -1,3 +1,6 @@
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
 import disnake
 
 from bot_runtime import MAX_SELECT_OPTIONS
@@ -7,6 +10,8 @@ from state import ensure_admin_state, load_json_data, utc_now_iso
 from utils.auditUtils import interaction_actor, log_event
 from utils.commonUtils import jsonFile
 from utils.jsonUtils import writeToJsonFile
+
+LINK_REQUEST_LIFETIME = timedelta(hours=24)
 
 
 async def refresh_configured_admin_message(json_data=None):
@@ -171,6 +176,7 @@ def discord_link_requests(json_data):
     requests = []
     seen = set()
     summoners = json_data.get("summoners") or {}
+    cutoff = datetime.now(timezone.utc) - LINK_REQUEST_LIFETIME
     for request in json_data.get("discordLinkRequests") or []:
         if not isinstance(request, dict):
             continue
@@ -180,16 +186,21 @@ def discord_link_requests(json_data):
             continue
         if summoners[summoner].get("discordUserId"):
             continue
-        request_id = request.get("id") or discord_link_request_id(user_id, summoner)
-        if request_id in seen:
+        try:
+            requested_at = datetime.fromisoformat(request.get("requestedAt", ""))
+            if requested_at.tzinfo is None or requested_at <= cutoff:
+                continue
+        except (TypeError, ValueError):
             continue
-        request["id"] = request_id
+        claim = discord_link_request_id(user_id, summoner)
+        if claim in seen:
+            continue
+        request["id"] = request.get("id") or claim
         request["discordUserId"] = user_id
         request["summonerFullName"] = summoner
         request.setdefault("discordDisplayName", user_id)
-        request.setdefault("requestedAt", utc_now_iso())
         requests.append(request)
-        seen.add(request_id)
+        seen.add(claim)
     json_data["discordLinkRequests"] = requests
     return requests
 
@@ -220,18 +231,12 @@ def request_discord_link(json_data, user, summoner_full_name):
         return False, t(json_data, "linked_accounts.already_linked_user", summoner=summoner_full_name, user_id=current_user_id)
 
     requests = discord_link_requests(json_data)
-    request_id = discord_link_request_id(user_id, summoner_full_name)
-    for request in requests:
-        if request.get("summonerFullName", "").lower() != summoner_full_name.lower():
-            continue
-        if request.get("discordUserId") == user_id:
-            request["discordDisplayName"] = discord_display_name(user)
-            request["requestedAt"] = utc_now_iso()
-            return True, t(json_data, "linked_accounts.request_refreshed", summoner=summoner_full_name)
-        return False, t(json_data, "linked_accounts.request_pending_conflict", summoner=summoner_full_name)
+    if any(request["discordUserId"] == user_id and request["summonerFullName"] == summoner_full_name
+           for request in requests):
+        return False, t(json_data, "linked_accounts.request_already_pending", summoner=summoner_full_name)
 
     requests.append({
-        "id": request_id,
+        "id": uuid4().hex,
         "discordUserId": user_id,
         "discordDisplayName": discord_display_name(user),
         "summonerFullName": summoner_full_name,
@@ -242,7 +247,7 @@ def request_discord_link(json_data, user, summoner_full_name):
 
 def approve_discord_link_request(json_data, request_id, user):
     request = find_discord_link_request(json_data, request_id)
-    if not request:
+    if not request or request["discordUserId"] != str(user.id):
         return False, t(json_data, "linked_accounts.request_no_longer_pending")
 
     primary = not bool(linked_summoners_for_user(json_data, user.id))

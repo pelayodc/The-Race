@@ -5,14 +5,16 @@ on:
     branches:
       - main
       - master
+      - develop
   pull_request:
     branches:
       - main
       - master
+      - develop
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
@@ -45,15 +47,27 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: "3.12"
           cache: pip
 
       - name: Install dependencies
         run: python -m pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Verify PostgreSQL client library
+        run: |
+          python - <<'PY'
+          from psycopg import pq
+
+          version = pq.version()
+          fixed = {16: 160011, 17: 170007, 18: 180001}
+          assert version >= fixed.get(version // 10000, 190000), f"Unpatched libpq version {version}"
+          PY
 
       - name: Compile Python modules
         run: python -m compileall -q src scripts
@@ -72,11 +86,41 @@ jobs:
       - name: Run tests
         run: pytest --cov=src --cov-report=term-missing --cov-report=xml
 
+      - name: Simulate SoloQ Challenge offline
+        run: python scripts/simulate_challenge.py
+
+      - name: Upload simulation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soloq-challenge-simulation
+          path: simulation-report/
+          if-no-files-found: ignore
+
       - name: Generate coverage badge
         run: genbadge coverage --local -i coverage.xml -o img/coverage.svg
 
+      - name: Upload coverage badge
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-badge
+          path: img/coverage.svg
+
+  publish-badge:
+    needs: test
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage-badge
+          path: img
       - name: Commit coverage badge
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         run: |
           if git diff --quiet -- img/coverage.svg; then
             echo "Coverage badge unchanged."

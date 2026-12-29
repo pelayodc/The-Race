@@ -7,14 +7,17 @@ from itertools import combinations, permutations
 import disnake
 
 from bot_runtime import CAPTAIN_DRAFT_TIMEOUT_SECONDS, MATCHMAKING_ODD_PLAYER_POLICIES, MATCHMAKING_ROLE_MODES, MATCHMAKING_ROLE_SOURCES, MATCHMAKING_ROLES, MATCHMAKING_TEAM_MODES, MAX_SELECT_OPTIONS
-from discord_helpers import get_discord_channel, get_guild_member, public_matchmaking_announcement, require_admin_interaction, send_ephemeral_followup, send_ephemeral_response, send_temporary_public_message
+from discord_helpers import get_discord_channel, get_guild_member, public_matchmaking_announcement, require_admin_interaction, require_allowed_guild, send_ephemeral_followup, send_ephemeral_response, send_temporary_public_message
 from i18n import t
 from linked_accounts import primary_summoner_queue_data
 from persistent_messages import refresh_configured_admin_message, refresh_configured_matchmaking_message
-from state import effective_matchmaking_role_mode, effective_matchmaking_role_source, effective_matchmaking_separate_channels, effective_matchmaking_team_mode, effective_odd_players_policy, ensure_matchmaking_state, forced_mode_text, load_json_data, matchmaking_channel_id, normalize_matchmaking_role, odd_players_policy_label, role_label, role_mode_label, role_source_label, team_mode_label, team_mode_lock_text, voice_mode_label
+from state import effective_matchmaking_role_mode, effective_matchmaking_role_source, effective_matchmaking_separate_channels, effective_matchmaking_team_mode, effective_odd_players_policy, ensure_matchmaking_state, forced_mode_text, guild_is_allowed, load_json_data, matchmaking_channel_id, normalize_matchmaking_role, odd_players_policy_label, role_label, role_mode_label, role_source_label, team_mode_label, team_mode_lock_text, voice_mode_label
 from utils.auditUtils import interaction_actor, log_event, system_actor
 from utils.commonUtils import jsonFile
 from utils.jsonUtils import writeToJsonFile
+
+
+_match_start_lock = asyncio.Lock()
 
 
 def user_queue_index(queue, user_id):
@@ -32,6 +35,103 @@ def remove_user_from_matchmaking_queue(json_data, user_id):
         return False
     del queue[index]
     return True
+
+async def resolve_voice_channel_members(guild, voice_channel):
+    members = list(getattr(voice_channel, "members", None) or [])
+    seen_ids = {str(member.id) for member in members}
+    voice_states = getattr(voice_channel, "voice_states", None) or {}
+    for user_id in voice_states:
+        if str(user_id) in seen_ids:
+            continue
+        member = await get_guild_member(guild, user_id)
+        if member is not None:
+            members.append(member)
+            seen_ids.add(str(member.id))
+    return members
+
+def add_voice_channel_members_to_queue(json_data, voice_channel, members):
+    ensure_matchmaking_state(json_data)
+    if json_data.get("matchmakingDraft"):
+        return False, t(json_data, "matchmaking.draft_active_join"), {"added": 0, "alreadyQueued": 0, "skippedFull": 0}
+
+    queue = json_data["matchmakingQueue"]
+    added = 0
+    already_queued = 0
+    skipped_full = 0
+
+    for member in members:
+        if getattr(member, "bot", False):
+            continue
+        index = user_queue_index(queue, member.id)
+        if index is not None:
+            queue[index]["displayName"] = member.display_name
+            queue[index]["voiceChannelId"] = voice_channel.id
+            queue[index].update(primary_summoner_queue_data(json_data, member.id))
+            already_queued += 1
+        elif len(queue) >= 10:
+            skipped_full += 1
+        else:
+            player = {
+                "userId": member.id,
+                "displayName": member.display_name,
+                "voiceChannelId": voice_channel.id,
+            }
+            player.update(primary_summoner_queue_data(json_data, member.id))
+            queue.append(player)
+            added += 1
+
+    channel_label = getattr(voice_channel, "mention", None) or f"<#{voice_channel.id}>"
+    details = {"added": added, "alreadyQueued": already_queued, "skippedFull": skipped_full}
+
+    if added == 0 and skipped_full > 0:
+        return False, t(json_data, "matchmaking.queue_full"), details
+    if added == 0 and already_queued > 0:
+        return True, t(json_data, "matchmaking.voice_channel_already_queued", channel=channel_label, total=len(queue)), details
+    if added == 0:
+        return False, t(json_data, "matchmaking.voice_channel_no_members", channel=channel_label), details
+
+    message = t(json_data, "matchmaking.voice_channel_added", added=added, channel=channel_label, total=len(queue))
+    if already_queued > 0:
+        message += t(json_data, "matchmaking.voice_channel_already_suffix", count=already_queued)
+    if skipped_full > 0:
+        message += t(json_data, "matchmaking.voice_channel_full_suffix", count=skipped_full)
+    return True, message, details
+
+async def add_caller_voice_channel_to_queue(inter):
+    json_data = ensure_matchmaking_state(load_json_data())
+    if _match_start_lock.locked():
+        return False, t(json_data, "menus.busy"), json_data
+
+    member = inter.author
+    voice = getattr(member, "voice", None)
+    if (not voice or not getattr(voice, "channel", None)) and getattr(inter, "guild", None):
+        guild_member = await get_guild_member(inter.guild, member.id)
+        if guild_member is not None:
+            member = guild_member
+            voice = getattr(member, "voice", None)
+
+    voice_channel = voice.channel if voice and getattr(voice, "channel", None) else None
+    if voice_channel is None:
+        return False, t(json_data, "matchmaking.admin_need_voice"), json_data
+
+    members = await resolve_voice_channel_members(inter.guild, voice_channel)
+    json_data = ensure_matchmaking_state(load_json_data())
+    if _match_start_lock.locked():
+        return False, t(json_data, "menus.busy"), json_data
+
+    success, message, details = add_voice_channel_members_to_queue(json_data, voice_channel, members)
+    if details["added"] > 0 or details["alreadyQueued"] > 0:
+        writeToJsonFile(jsonFile, json_data)
+        await refresh_configured_matchmaking_message(json_data)
+        await refresh_configured_admin_message(json_data)
+    log_event(
+        "matchmaking_add_voice_channel",
+        actor=interaction_actor(inter),
+        status="success" if success else "error",
+        summary=message,
+        details={"voiceChannelId": voice_channel.id, **details},
+    )
+    return success, message, json_data
 
 def player_id(player):
     return str(player.get("userId"))
@@ -521,6 +621,13 @@ async def active_matchmaking_queue(guild, json_data):
     return active_queue
 
 async def finish_matchmaking_teams(guild, json_data, team_one, team_two, mode, note=None):
+    if _match_start_lock.locked():
+        return False, t(json_data, "menus.busy"), json_data
+    async with _match_start_lock:
+        return await _finish_matchmaking_teams(guild, json_data, team_one, team_two, mode, note)
+
+
+async def _finish_matchmaking_teams(guild, json_data, team_one, team_two, mode, note=None):
     team_one, team_two = ensure_role_assignments(json_data, team_one, team_two)
     json_data["matchmakingInProgress"] = True
     writeToJsonFile(jsonFile, json_data)
@@ -535,9 +642,9 @@ async def finish_matchmaking_teams(guild, json_data, team_one, team_two, mode, n
             if first_voice:
                 category = first_voice.category
 
-            overwrites = {
-                guild.default_role: disnake.PermissionOverwrite(view_channel=True, connect=True)
-            }
+            overwrites = dict(category.overwrites) if category else {}
+            if first_voice:
+                overwrites.update(first_voice.overwrites)
             team_one_channel = await guild.create_voice_channel("Team 1", category=category, overwrites=overwrites)
             team_two_channel = await guild.create_voice_channel("Team 2", category=category, overwrites=overwrites)
             created_channels = [team_one_channel.id, team_two_channel.id]
@@ -575,14 +682,29 @@ async def finish_matchmaking_teams(guild, json_data, team_one, team_two, mode, n
                         pass
             return False, "Discord rejected the channel creation or member move request.", json_data
 
+    neutral_score = neutral_unlinked_score(players)
+    scores_available = has_valid_player_scores(players)
+    captain_ids = [str(cid) for cid in (json_data.get("matchmakingDraft") or {}).get("captainIds", [])]
+    json_data["lastMatchResult"] = {
+        "mode": mode,
+        "finishedAt": datetime.now(timezone.utc).isoformat(),
+        "captainIds": captain_ids,
+        "teamOne": [dict(player) for player in team_one],
+        "teamTwo": [dict(player) for player in team_two],
+        "teamOneScore": sum(player_score(player, neutral_score) for player in team_one),
+        "teamTwoScore": sum(player_score(player, neutral_score) for player in team_two),
+        "note": note,
+    }
     json_data["matchmakingQueue"] = []
     json_data["matchmakingDraft"] = None
     json_data["matchmakingTeamChannelIds"] = created_channels
+    if created_channels:
+        json_data["matchmakingTeamGuildId"] = guild.id
+    else:
+        json_data.pop("matchmakingTeamGuildId", None)
     json_data["matchmakingInProgress"] = False
     writeToJsonFile(jsonFile, json_data)
 
-    neutral_score = neutral_unlinked_score(players)
-    scores_available = has_valid_player_scores(players)
     team_one_score = sum(player_score(player, neutral_score) for player in team_one) if scores_available else "-"
     team_two_score = sum(player_score(player, neutral_score) for player in team_two) if scores_available else "-"
     role_mode = effective_matchmaking_role_mode(json_data)
@@ -634,6 +756,8 @@ async def start_matchmaking_queue(guild, json_data, starter_user_id=None):
         if is_draft_complete(json_data):
             return await finish_captain_draft_if_complete(guild, json_data)
         writeToJsonFile(jsonFile, json_data)
+        from activity_server import broadcast_draft_update
+        await broadcast_draft_update(json_data)
         captains = ", ".join(f"<@{captain_id}>" for captain_id in json_data["matchmakingDraft"]["captainIds"])
         return True, t(json_data, "matchmaking.draft_started", captains=captains), json_data
 
@@ -971,6 +1095,9 @@ class AdminTeamModeLockSelect(disnake.ui.Select):
         if not await require_admin_interaction(inter):
             return
         json_data = ensure_matchmaking_state(load_json_data())
+        if _match_start_lock.locked():
+            await send_ephemeral_followup(inter, t(json_data, "menus.busy"))
+            return
         if json_data.get("matchmakingDraft"):
             await send_ephemeral_response(inter, t(json_data, "matchmaking.team_lock_active"))
             return
@@ -1110,11 +1237,8 @@ class MyRoleButton(disnake.ui.Button):
         )
 
     async def callback(self, inter: disnake.MessageInteraction):
-        json_data = ensure_matchmaking_state(load_json_data())
-        if user_queue_index(json_data["matchmakingQueue"], inter.author.id) is None:
-            await send_ephemeral_response(inter, t(json_data, "matchmaking.only_queued_settings"))
-            return
-        await send_ephemeral_response(inter, t(json_data, "matchmaking.choose_my_role"), view=PlayerRoleView(inter.author.id, json_data))
+        from discord_menus import open_matchmaking_menu
+        await open_matchmaking_menu(inter, "my_role")
 
 class StartMatchButton(disnake.ui.Button):
     def __init__(self, json_data=None):
@@ -1173,14 +1297,19 @@ class MatchmakingView(disnake.ui.View):
 
     @disnake.ui.button(label="Join", style=disnake.ButtonStyle.green, custom_id="matchmaking:join")
     async def join(self, button: disnake.ui.Button, inter: disnake.MessageInteraction):
+        if not await require_allowed_guild(inter):
+            return
         await inter.response.defer(ephemeral=True)
+        json_data = ensure_matchmaking_state(load_json_data())
+        if _match_start_lock.locked():
+            await send_ephemeral_followup(inter, t(json_data, "menus.busy"))
+            return
         member = inter.author
         voice_channel = member.voice.channel if getattr(member, "voice", None) and member.voice else None
         if voice_channel is None:
-            await send_ephemeral_followup(inter, t(ensure_matchmaking_state(load_json_data()), "matchmaking.need_voice"))
+            await send_ephemeral_followup(inter, t(json_data, "matchmaking.need_voice"))
             return
 
-        json_data = ensure_matchmaking_state(load_json_data())
         if json_data.get("matchmakingDraft"):
             await send_ephemeral_followup(inter, t(json_data, "matchmaking.draft_active_join"))
             return
@@ -1212,8 +1341,13 @@ class MatchmakingView(disnake.ui.View):
 
     @disnake.ui.button(label="Leave", style=disnake.ButtonStyle.red, custom_id="matchmaking:leave")
     async def leave(self, button: disnake.ui.Button, inter: disnake.MessageInteraction):
+        if not await require_allowed_guild(inter):
+            return
         await inter.response.defer(ephemeral=True)
         json_data = ensure_matchmaking_state(load_json_data())
+        if _match_start_lock.locked():
+            await send_ephemeral_followup(inter, t(json_data, "menus.busy"))
+            return
         if not remove_user_from_matchmaking_queue(json_data, inter.author.id):
             await send_ephemeral_followup(inter, t(json_data, "matchmaking.not_in_queue"))
             return
@@ -1244,11 +1378,10 @@ class MatchmakingView(disnake.ui.View):
 
     @disnake.ui.button(label="Settings", style=disnake.ButtonStyle.blurple, custom_id="matchmaking:settings")
     async def settings(self, button: disnake.ui.Button, inter: disnake.MessageInteraction):
-        json_data = ensure_matchmaking_state(load_json_data())
-        if user_queue_index(json_data["matchmakingQueue"], inter.author.id) is None:
-            await send_ephemeral_response(inter, t(json_data, "matchmaking.only_queued_settings"))
+        if not await require_allowed_guild(inter):
             return
-        await send_ephemeral_response(inter, embed=matchmaking_settings_embed(json_data), view=MatchmakingSettingsView(inter.author.id, json_data))
+        from discord_menus import open_matchmaking_menu
+        await open_matchmaking_menu(inter)
 
 class QueueRemoveSelect(disnake.ui.Select):
     def __init__(self, queue, json_data=None):
@@ -1360,6 +1493,8 @@ class MatchmakingAdminView(disnake.ui.View):
                 child.label = t(json_data, "matchmaking.set_admin_role")
             elif getattr(child, "custom_id", None) == "admin:matchmaking:view_roles":
                 child.label = t(json_data, "matchmaking.view_roles")
+            elif getattr(child, "custom_id", None) == "admin:matchmaking:add_voice_channel":
+                child.label = t(json_data, "matchmaking.add_voice_channel")
 
     @disnake.ui.button(label="Force start", style=disnake.ButtonStyle.green, custom_id="admin:matchmaking:force_start")
     async def force_start(self, button: disnake.ui.Button, inter: disnake.MessageInteraction):
@@ -1404,6 +1539,14 @@ class MatchmakingAdminView(disnake.ui.View):
         log_event("matchmaking_roles_viewed", actor=interaction_actor(inter), status="success", summary="Admin viewed matchmaking role preferences.")
         await send_ephemeral_response(inter, embed=role_preferences_admin_embed(json_data))
 
+    @disnake.ui.button(label="Add my voice channel", style=disnake.ButtonStyle.green, custom_id="admin:matchmaking:add_voice_channel", row=2)
+    async def add_voice_channel(self, button: disnake.ui.Button, inter: disnake.MessageInteraction):
+        if not await require_admin_interaction(inter):
+            return
+        await inter.response.defer(ephemeral=True)
+        _, message, _ = await add_caller_voice_channel_to_queue(inter)
+        await send_ephemeral_followup(inter, message)
+
 def matchmaking_admin_embed(json_data):
     ensure_matchmaking_state(json_data)
     fallback_text = ""
@@ -1429,7 +1572,12 @@ def matchmaking_admin_embed(json_data):
     return embed
 
 async def delete_empty_matchmaking_team_channels(guild):
+    if not guild_is_allowed(guild):
+        return
     json_data = ensure_matchmaking_state(load_json_data())
+    owner_guild_id = json_data.get("matchmakingTeamGuildId")
+    if owner_guild_id is not None and str(guild.id) != str(owner_guild_id):
+        return
     channel_ids = json_data.get("matchmakingTeamChannelIds", [])
     remaining_channel_ids = []
     changed = False
@@ -1443,6 +1591,8 @@ async def delete_empty_matchmaking_team_channels(guild):
             try:
                 await channel.delete()
                 changed = True
+            except disnake.NotFound:
+                changed = True
             except (disnake.Forbidden, disnake.HTTPException):
                 remaining_channel_ids.append(channel_id)
         else:
@@ -1450,6 +1600,8 @@ async def delete_empty_matchmaking_team_channels(guild):
 
     if changed:
         json_data["matchmakingTeamChannelIds"] = remaining_channel_ids
+        if not remaining_channel_ids:
+            json_data.pop("matchmakingTeamGuildId", None)
         writeToJsonFile(jsonFile, json_data)
 
 async def process_captain_draft_timeout():

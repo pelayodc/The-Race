@@ -14,6 +14,8 @@ Maintenance notes:
 - `src/bot_commands.py`: slash commands for list, personal reports, patch notes, admin setup, channel configuration, linked accounts, and public add/remove.
 - `src/bot_events.py`: `on_ready`, voice state updates, scheduled leaderboard loop, scheduled patch loop, and captain draft timeout loop.
 - `src/discord_helpers.py`: channel/message fetch helpers, ephemeral responses, temporary messages, permission checks, and admin interaction guard.
+- `src/menu_session.py`: private session ownership, fixed expiration, component helpers, and pagination.
+- `src/discord_menus.py`: private navigation for administration, account links, requests, subscriptions, and grouped matchmaking settings. Imports business modules lazily to avoid circular imports.
 
 Maintenance notes:
 
@@ -30,20 +32,23 @@ Maintenance notes:
 
 - New admin actions should call `require_admin_interaction()`, log an audit event, update runtime status when applicable, and refresh persistent messages affected by the change.
 
-## Leaderboard and Daily Image Flow
+## Leaderboard, SoloQ Subscriptions, and Daily Image Flow
 
-- `src/leaderboard.py`: leaderboard embeds, daily image send, runtime status fields, cached leaderboard reconstruction, forced refresh, forced daily image, add/remove summoners.
-- `src/utils/dataUtils.py`: Riot API calls, backoff, rank refresh, match cache refresh, high-elo cache, MVP score inputs, patch note checks.
-- `src/utils/drawUtils.py`: Pillow rendering for leaderboard images, daily rank image, champion chips, LP change badges, MVP badges, and gold graph images.
-- `src/utils/commonUtils.py`: environment values, Riot/Data Dragon version, rank scoring, rank icon paths, and `Summoner` model.
+- `src/leaderboard.py`: leaderboard embeds (hiding secondary accounts by default with Discord display names and renumbering), `LeaderboardView` (Full leaderboard and Subscriptions buttons), `SoloQueueSubscriptionView`, daily image send, runtime status fields, cached leaderboard reconstruction, forced refresh, forced daily image, and add/remove summoners.
+- `src/solo_queue.py`: live Solo/Duo game detection via Riot Spectator v5 API, secondary-account filtering helpers, DM subscription toggles, start/finish notifications, and pending-finish retries.
+- `src/utils/dataUtils.py`: Riot API calls (`riot_get()` / `riot_get_status()`), backoff, rank refresh, match cache refresh, high-elo cache matching by `puuid` or `summonerId`, MVP score inputs, and patch note checks.
+- `src/utils/drawUtils.py`: Pillow rendering for leaderboard images, daily rank image (excluding secondary accounts), champion chips, LP change badges, MVP badges, and gold graph images.
+- `src/utils/commonUtils.py`: environment values, Riot/Data Dragon version, rank scoring (including Master/Grandmaster/Challenger offsets), rank icon paths, and `Summoner` model.
 
 Maintenance notes:
 
-- Do not bypass `riot_get()` for Riot requests that participate in refresh loops.
+- Do not bypass `riot_get()` or `riot_get_status()` for Riot requests that participate in refresh loops.
 - Generated images are outputs. The source of truth is fetched/cached leaderboard data.
 - Image layout changes should be visually checked with generated sample output.
 
 ## Matchmaking
+
+- `src/soloq_challenge.py`, `src/challenge_store.py`, `src/challenge_service.py`, and `src/challenge_ui.py`: challenge rules, independent transactional persistence, Riot collection/channel lifecycle, and Discord menus. See [[SoloQ Challenge|SoloQ-Challenge]].
 
 - `src/matchmaking.py`: queue state, team balancing, captain draft, role preferences, voice channel movement, matchmaking embeds, public and admin views, and draft timeout processing.
 - `src/state.py`: matchmaking defaults and effective settings.
@@ -118,11 +123,13 @@ Maintenance notes:
 - `src/bot_commands.py`
 - `src/admin_panel.py`
 - `src/leaderboard.py`
+- `src/solo_queue.py`
 - `src/matchmaking.py`
 - `src/linked_accounts.py`
 - `src/personal_report.py`
 - `src/persistent_messages.py`
 - `src/state.py`
+- `src/storage.py`
 - `src/i18n.py`
 - `src/locales/`
 - `src/utils/auditUtils.py`
@@ -131,3 +138,4 @@ Maintenance notes:
 - `src/utils/drawUtils.py`
 - `src/utils/jsonUtils.py`
 - `src/Imgs/`
+- `tests/`

@@ -26,10 +26,13 @@ def drawChampionImage(canvas, x, y, champ, win, remake, mvp, size=100, drawMvpBa
 
     try:
         if os.path.exists(imgPath):
-            img = Image.open(imgPath).convert("RGBA")
+            with Image.open(imgPath, formats=["PNG"]) as source:
+                img = source.convert("RGBA")
         else:
-            response = requests.get(f"http://ddragon.leagueoflegends.com/cdn/{version}/img/champion/{champName}.png")
-            img = Image.open(BytesIO(response.content)).convert("RGBA")
+            response = requests.get(f"https://ddragon.leagueoflegends.com/cdn/{version}/img/champion/{champName}.png", timeout=15)
+            response.raise_for_status()
+            with Image.open(BytesIO(response.content), formats=["PNG"]) as source:
+                img = source.convert("RGBA")
             os.makedirs(os.path.dirname(imgPath), exist_ok=True)
             img.save(imgPath)
     except Exception:
@@ -76,9 +79,10 @@ def drawChampionImage(canvas, x, y, champ, win, remake, mvp, size=100, drawMvpBa
 
 
 def drawURLImage(canvas, url, x, y, w=0, opacity=1.0, cropTop=None, cropBottom=None, makeRound=False):
-    response = requests.get(url)
-    img = Image.open(BytesIO(response.content))
-    img = img.convert("RGBA")
+    response = requests.get(url, timeout=15)
+    response.raise_for_status()
+    with Image.open(BytesIO(response.content), formats=["PNG", "JPEG", "WEBP"]) as source:
+        img = source.convert("RGBA")
 
     # Crop the top and bottom of the image
     if cropTop is not None and cropBottom is not None:
@@ -461,7 +465,7 @@ def drawSummonerRow(canvas, summoner, index, y, daily, icons, hotStreakIcon, col
     elif recentLosses(summoner) >= 3:
         canvas.paste(coldStreakIcon, (streakX, y + 27), coldStreakIcon)
 
-    rankText = f"{summoner.tier} {Rank.rankToNumber(summoner.rank)}"
+    rankText = Rank.formatTierRank(summoner.tier, summoner.rank, numeric=True)
     draw.text((playerX, y + 58), rankText, fill=(229, 233, 242), font=fonts["tier"])
 
     totalGames = summoner.wins + summoner.losses

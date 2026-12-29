@@ -30,5 +30,24 @@ services:
     # volumes:
     #   - ./data.json:/app/data.json:ro
 
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["activity"]
+    restart: unless-stopped
+    depends_on:
+      - bot
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      ACTIVITY_DOMAIN: ${ACTIVITY_DOMAIN:-localhost}
+      ACTIVITY_PORT: ${ACTIVITY_PORT:-8080}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
 volumes:
   postgres-data:
+  caddy-data:
+  caddy-config:
